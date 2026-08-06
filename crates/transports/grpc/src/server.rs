@@ -111,8 +111,8 @@ impl GrpcServer {
             .into_inner()
             .named_layer(
                 PipelineExecutionServiceServer::new(execution_service)
-                    .max_decoding_message_size(10 * 1024 * 1024)
-                    .max_encoding_message_size(10 * 1024 * 1024)
+                    .max_decoding_message_size(2 * 1024 * 1024 * 1024)
+                    .max_encoding_message_size(2 * 1024 * 1024 * 1024)
             );
 
         let streaming_service = tower::ServiceBuilder::new()
@@ -121,8 +121,8 @@ impl GrpcServer {
             .into_inner()
             .named_layer(
                 StreamingPipelineServiceServer::new(streaming_service)
-                    .max_decoding_message_size(10 * 1024 * 1024)
-                    .max_encoding_message_size(10 * 1024 * 1024)
+                    .max_decoding_message_size(2 * 1024 * 1024 * 1024)
+                    .max_encoding_message_size(2 * 1024 * 1024 * 1024)
             );
 
         let control_service = tower::ServiceBuilder::new()
@@ -146,8 +146,6 @@ impl GrpcServer {
             // HTTP/2 keepalive ping to keep connections alive
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
-            // Connection timeouts
-            .timeout(std::time::Duration::from_secs(60))
             // Enable HTTP/1.1 for gRPC-Web
             .accept_http1(true)
             // Tracing
@@ -205,8 +203,8 @@ impl GrpcServer {
             .into_inner()
             .named_layer(
                 PipelineExecutionServiceServer::new(execution_service)
-                    .max_decoding_message_size(10 * 1024 * 1024)
-                    .max_encoding_message_size(10 * 1024 * 1024)
+                    .max_decoding_message_size(2 * 1024 * 1024 * 1024)
+                    .max_encoding_message_size(2 * 1024 * 1024 * 1024)
             );
 
         let streaming_service = tower::ServiceBuilder::new()
@@ -215,8 +213,8 @@ impl GrpcServer {
             .into_inner()
             .named_layer(
                 StreamingPipelineServiceServer::new(streaming_service)
-                    .max_decoding_message_size(10 * 1024 * 1024)
-                    .max_encoding_message_size(10 * 1024 * 1024)
+                    .max_decoding_message_size(2 * 1024 * 1024 * 1024)
+                    .max_encoding_message_size(2 * 1024 * 1024 * 1024)
             );
 
         let control_service = tower::ServiceBuilder::new()
@@ -240,8 +238,6 @@ impl GrpcServer {
             // HTTP/2 keepalive ping to keep connections alive
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
-            // Connection timeouts
-            .timeout(std::time::Duration::from_secs(60))
             // Enable HTTP/1.1 for gRPC-Web
             .accept_http1(true)
             // Tracing
@@ -355,7 +351,7 @@ fn deployment_service_from_env(
             maximum_exclusive: None,
         },
         python: python_targets_from_env(),
-        accelerators: vec![AcceleratorBackend::Cpu],
+        accelerators: accelerators_from_env(),
         memory_bytes,
         available_cache_bytes: cache_bytes,
         media_devices: env_list("REMOTEMEDIA_MEDIA_DEVICES"),
@@ -410,6 +406,34 @@ fn env_list(name: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Map a comma-separated `REMOTEMEDIA_ACCELERATORS` env value to the
+/// `AcceleratorBackend` capability list. Defaults to `[Cpu]` when unset or
+/// unrecognized. Accepts: cpu, cuda, rocm, metal, vulkan (case-insensitive).
+fn accelerators_from_env() -> Vec<AcceleratorBackend> {
+    let raw = std::env::var("REMOTEMEDIA_ACCELERATORS").unwrap_or_default();
+    let mut out: Vec<AcceleratorBackend> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| match v.to_ascii_lowercase().as_str() {
+            "cpu" => AcceleratorBackend::Cpu,
+            "cuda" => AcceleratorBackend::Cuda {
+                version: "12".to_owned(),
+            },
+            "rocm" => AcceleratorBackend::Rocm {
+                version: "6".to_owned(),
+            },
+            "metal" => AcceleratorBackend::Metal,
+            "vulkan" => AcceleratorBackend::Vulkan,
+            _ => AcceleratorBackend::Cpu,
+        })
+        .collect();
+    if out.is_empty() {
+        out.push(AcceleratorBackend::Cpu);
+    }
+    out
 }
 
 #[cfg(test)]
