@@ -164,6 +164,18 @@ impl ActivationRegistry {
         let mut retained_content = BTreeSet::new();
         for revision in self.state.installed.values() {
             retained_content.extend(revision.content_digests.iter().cloned());
+            // External assets are materialized into releases and remain part
+            // of an active/previous/pinned revision even though they are not
+            // OCI bundle layers. Retain both the current aggregate field and
+            // the legacy external-only field for registries written by older
+            // runtimes.
+            retained_content.extend(revision.assets.iter().map(|asset| asset.digest.clone()));
+            retained_content.extend(
+                revision
+                    .external_assets
+                    .iter()
+                    .map(|asset| asset.digest.clone()),
+            );
         }
         let removed = content.remove_unreferenced(&retained_content)?;
         self.persist()?;
@@ -213,7 +225,7 @@ fn sync_parent(path: &Path) -> Result<(), DeploymentError> {
 
 #[cfg(test)]
 mod tests {
-    use remotemedia_bundle::{sha256_digest, DescriptorIdentity};
+    use remotemedia_bundle::{sha256_digest, AssetStorage, DescriptorIdentity};
 
     use super::*;
 
@@ -294,6 +306,7 @@ mod tests {
         let old_blob = install_blob(&store, b"old");
         let active_blob = install_blob(&store, b"active");
         let pinned_blob = install_blob(&store, b"pinned");
+        let active_asset_blob = install_blob(&store, b"active-asset");
         let unused_blob = install_blob(&store, b"unused");
         let mut registry = ActivationRegistry::open(temp.path().join("state")).unwrap();
         for (bundle, blob) in [
@@ -306,11 +319,21 @@ mod tests {
         }
         registry.activate("voice", "old").unwrap();
         registry.activate("voice", "active").unwrap();
+        let active = registry.state.installed.get_mut("active").unwrap();
+        active.assets.push(AssetDescriptor {
+            name: "model.bin".to_owned(),
+            digest: active_asset_blob.clone(),
+            size: b"active-asset".len() as u64,
+            cache_key: "active-model".to_owned(),
+            license: None,
+            storage: AssetStorage::Embedded,
+        });
         registry.pin("pinned").unwrap();
         let removed = registry.garbage_collect(&store).unwrap();
         assert_eq!(removed, vec![unused_blob]);
         assert!(store.contains(&old_blob));
         assert!(store.contains(&active_blob));
+        assert!(store.contains(&active_asset_blob));
         assert!(store.contains(&pinned_blob));
     }
 }

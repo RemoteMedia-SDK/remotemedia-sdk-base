@@ -6,7 +6,7 @@ use remotemedia_bundle::{
     sha256_digest, AssetDescriptor, AssetStorage, CredentialPolicy, DescriptorIdentity,
     NativeRuntimeClosure, NativeRuntimeFileMode,
 };
-use reqwest::header::{HeaderValue, AUTHORIZATION, RANGE};
+use reqwest::header::{HeaderValue, AUTHORIZATION, LOCATION, RANGE};
 
 use crate::DeploymentError;
 
@@ -107,30 +107,81 @@ impl ReqwestExternalAssetTransport {
 
 impl ExternalAssetTransport for ReqwestExternalAssetTransport {
     fn open(&self, asset: &AssetDescriptor, offset: u64) -> Result<Box<dyn Read>, DeploymentError> {
-        let url = Self::request_url(asset)?;
-        let mut request = self.client.get(url);
-        if let Some(token) = self.authorization(asset) {
-            request = request.header(AUTHORIZATION, token.clone());
+        let original_url = Self::request_url(asset)?;
+        let mut url = original_url.clone();
+        for redirect_count in 0..=5 {
+            let mut request = self.client.get(url.clone());
+            // Never forward a target-held credential to a redirect host. This
+            // still permits public, digest-pinned assets such as Hugging Face
+            // model blobs to redirect to their CDN.
+            if same_origin(&url, &original_url) {
+                if let Some(token) = self.authorization(asset) {
+                    request = request.header(AUTHORIZATION, token.clone());
+                }
+            }
+            if offset > 0 {
+                request = request.header(RANGE, format!("bytes={offset}-"));
+            }
+            let response = request
+                .send()
+                .map_err(|error| DeploymentError::ExternalAssetFetch(error.to_string()))?;
+            if response.status().is_redirection() {
+                if redirect_count == 5 {
+                    return Err(DeploymentError::ExternalAssetFetch(
+                        "external asset exceeded 5 HTTPS redirects".to_owned(),
+                    ));
+                }
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .ok_or_else(|| {
+                        DeploymentError::ExternalAssetFetch(
+                            "external asset redirect omitted Location".to_owned(),
+                        )
+                    })?
+                    .to_str()
+                    .map_err(|_| {
+                        DeploymentError::ExternalAssetFetch(
+                            "external asset redirect Location is not UTF-8".to_owned(),
+                        )
+                    })?;
+                url = validated_redirect_url(&url, location)?;
+                continue;
+            }
+            let expected = if offset == 0 {
+                response.status().is_success()
+            } else {
+                response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            };
+            if !expected {
+                return Err(DeploymentError::ExternalAssetFetch(format!(
+                    "unexpected HTTP status {} for external asset",
+                    response.status()
+                )));
+            }
+            return Ok(Box::new(response));
         }
-        if offset > 0 {
-            request = request.header(RANGE, format!("bytes={offset}-"));
-        }
-        let response = request
-            .send()
-            .map_err(|error| DeploymentError::ExternalAssetFetch(error.to_string()))?;
-        let expected = if offset == 0 {
-            response.status().is_success()
-        } else {
-            response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-        };
-        if !expected {
-            return Err(DeploymentError::ExternalAssetFetch(format!(
-                "unexpected HTTP status {} for external asset",
-                response.status()
-            )));
-        }
-        Ok(Box::new(response))
+        unreachable!("redirect loop returns or errors")
     }
+}
+
+fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+fn validated_redirect_url(
+    current: &reqwest::Url,
+    location: &str,
+) -> Result<reqwest::Url, DeploymentError> {
+    let url = current
+        .join(location)
+        .map_err(|_| DeploymentError::InvalidAssetSource(location.to_owned()))?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err(DeploymentError::InvalidAssetSource(url.to_string()));
+    }
+    Ok(url)
 }
 
 impl ContentStore {
@@ -727,6 +778,17 @@ mod tests {
             transport.authorization(&asset).unwrap(),
             &HeaderValue::from_static("Bearer target-token")
         );
+    }
+
+    #[test]
+    fn redirects_must_remain_https_and_credentials_do_not_cross_origins() {
+        let origin = reqwest::Url::parse("https://models.example/model.bin").unwrap();
+        let same = validated_redirect_url(&origin, "/objects/model.bin").unwrap();
+        let cdn = validated_redirect_url(&origin, "https://cdn.example/model.bin").unwrap();
+        assert!(same_origin(&origin, &same));
+        assert!(!same_origin(&origin, &cdn));
+        assert!(validated_redirect_url(&origin, "http://models.example/model.bin").is_err());
+        assert!(validated_redirect_url(&origin, "https://user@models.example/model.bin").is_err());
     }
 
     fn external_asset(bytes: &[u8]) -> AssetDescriptor {
