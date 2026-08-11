@@ -938,6 +938,10 @@ impl PipelineExecutor {
         manifest: Arc<Manifest>,
         input: TransportData,
     ) -> Result<TransportData> {
+        // Load any declared plugins *before* validating node types, so that
+        // plugin-provided node types (e.g. GGmlSileroVad) are registered in the
+        // executor registry ahead of the unknown-node-type check below.
+        self.ensure_plugins_loaded(&manifest).await?;
         // Validate manifest (cycles, unknown node types) then run capability
         // negotiation. The returned manifest may have FastResampleNode entries
         // spliced in by negotiation when `metadata.auto_negotiate` is set.

@@ -40,8 +40,8 @@ use std::sync::Arc;
 // `remotemedia-traits`. Historical `crate::nodes::*` paths keep working.
 pub use remotemedia_traits::runtime_context::{InitializeContextRead, NodeRuntimeContextRead};
 pub use remotemedia_traits::streaming::{
-    AsyncNodeWrapper, AsyncStreamingNode, NodeStatus, PacingNature, StreamingNode,
-    StreamingNodeFactory, SyncNodeWrapper, SyncStreamingNode, Tick,
+    AsyncNodeWrapper, AsyncStreamingNode, CaptureGate, NodeGateState, NodeStatus, PacingNature,
+    StreamingNode, StreamingNodeFactory, SyncNodeWrapper, SyncStreamingNode, Tick,
 };
 
 /// Context passed to [`StreamingNode::initialize`].

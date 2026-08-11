@@ -416,6 +416,30 @@ impl DeploymentService {
         Ok(())
     }
 
+    /// Extract a comparable plugin file stem from a manifest plugin spec, so a
+    /// materialized `plugins/<stem>.so` can be matched against the spec
+    /// regardless of whether the spec is a bare string or an explicit
+    /// `{"path": ...}` / `{"name": ...}` object (or an `embedded:<digest>`
+    /// shorthand).
+    fn plugin_stem(spec: &serde_json::Value) -> Option<String> {
+        let raw = match spec {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Object(o) => o
+                .get("path")
+                .or_else(|| o.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())?,
+            _ => return None,
+        };
+        // Strip an `embedded:` prefix if present.
+        let trimmed = raw.trim_start_matches("embedded:");
+        let path = std::path::Path::new(trimmed);
+        path.file_stem()
+            .or_else(|| std::path::Path::new(&raw).file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+    }
+
     fn resolve_native_plugin_paths(
         &self,
         revision: &DeploymentRevision,
@@ -426,39 +450,70 @@ impl DeploymentService {
         } else {
             &revision.assets
         };
-        let Some(closure) = &revision.native_runtime else {
+        let release = match self.content.native_runtime_release(&revision.bundle_digest) {
+            Ok(release) => release,
+            // Without a resolvable release directory we cannot rewrite any
+            // paths; return the manifest unchanged rather than failing.
+            Err(_) => return Ok(manifest),
+        };
+
+        // Collect plugin .so files materialized into the release's `plugins/`
+        // directory. Pure-plugin bundles (e.g. whisper) ship the plugin as a
+        // `plugin.native` layer without a native_runtime closure, so we must
+        // resolve the manifest's plugin specs against the on-disk materialized
+        // plugins rather than relying on the closure's file list.
+        let mut plugin_paths: Vec<String> = Vec::new();
+        let plugins_dir = release.join("plugins");
+        if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .map_or(false, |ext| ext == "so")
+                {
+                    plugin_paths.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        // Augment with native_runtime closure plugin files (existing behavior).
+        if let Some(closure) = &revision.native_runtime {
+            for file in closure
+                .files
+                .iter()
+                .filter(|file| file.path.starts_with("plugins/"))
+            {
+                plugin_paths.push(release.join(&file.path).to_string_lossy().into_owned());
+            }
+        }
+        plugin_paths.sort();
+        plugin_paths.dedup();
+
+        if plugin_paths.is_empty() {
             if assets.is_empty() {
                 return Ok(manifest);
             }
-            let release = self
-                .content
-                .native_runtime_release(&revision.bundle_digest)?;
             let mut value: serde_json::Value = serde_json::from_slice(&manifest)?;
             Self::resolve_asset_paths(&mut value, &release, assets);
             return Ok(remotemedia_bundle::canonical_json(&value)?);
-        };
-        let release = self.content.native_runtime_release(&revision.bundle_digest)?;
-        let plugin_paths: Vec<_> = closure
-            .files
-            .iter()
-            .filter(|file| file.path.starts_with("plugins/"))
-            .map(|file| release.join(&file.path).to_string_lossy().into_owned())
-            .collect();
-        if plugin_paths.is_empty() {
-            return Ok(manifest);
         }
+
         let mut value: serde_json::Value = serde_json::from_slice(&manifest)?;
-        let plugins = value
+        if let Some(plugins) = value
             .get_mut("plugins")
             .and_then(serde_json::Value::as_array_mut)
-            .ok_or_else(|| DeploymentError::Provisioning("native runtime has no manifest plugins".to_owned()))?;
-        if plugins.len() != plugin_paths.len() {
-            return Err(DeploymentError::Provisioning(
-                "native runtime plugin count does not match manifest plugins".to_owned(),
-            ));
-        }
-        for (plugin, path) in plugins.iter_mut().zip(plugin_paths) {
-            *plugin = serde_json::json!({"path": path});
+        {
+            for plugin in plugins.iter_mut() {
+                if let Some(stem) = Self::plugin_stem(plugin) {
+                    if let Some(found) = plugin_paths.iter().find(|pp| {
+                        std::path::Path::new(pp)
+                            .file_stem()
+                            .map_or(false, |s| s == std::ffi::OsStr::new(stem.as_str()))
+                    }) {
+                        *plugin = serde_json::json!({ "path": found });
+                    }
+                }
+            }
         }
         Self::resolve_asset_paths(&mut value, &release, assets);
         Ok(remotemedia_bundle::canonical_json(&value)?)

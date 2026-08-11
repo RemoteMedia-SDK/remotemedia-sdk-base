@@ -433,6 +433,18 @@ pub struct SessionControl {
     /// Read on the router hot path once per node per packet; lock-free via
     /// DashMap to avoid an async RwLock on every output.
     node_states: DashMap<String, NodeState>,
+    /// Broadcasts `(node_id, new_state)` on every node-state change so
+    /// listeners that must *act* on a transition — rather than merely
+    /// consult the state on their next packet — can await it. Gated
+    /// source nodes use this to acquire/release their capture device on
+    /// the transition edge; without it a source with no input rail would
+    /// never observe a state change, since the hot-path read in the
+    /// router only runs per inbound packet.
+    ///
+    /// Kept alongside `node_states` rather than replacing it: the router
+    /// hot path stays a lock-free DashMap read, and this channel costs
+    /// nothing when nobody subscribes.
+    node_state_tx: broadcast::Sender<(String, NodeState)>,
     /// Optional fire-and-forget channel installed by the transport layer
     /// (e.g. WebRTC `ServerPeer`) so Rust nodes can request a drain of
     /// the transport's outbound audio buffer without depending on the
@@ -576,6 +588,10 @@ impl SystemEventReceiver {
 impl SessionControl {
     pub fn new(session_id: impl Into<String>) -> Arc<Self> {
         let (close_tx, _) = broadcast::channel(1);
+        // Node-state transitions are rare (a PTT press is two frames) but
+        // must not be missed by a gated source, so give the channel enough
+        // slack to absorb a burst of toggles between listener polls.
+        let (node_state_tx, _) = broadcast::channel(64);
 
         // Honor the env-var opt-out for tests that want strict live-only semantics.
         let retained_cap = if std::env::var_os("RUNTIME_DISABLE_SYSTEM_REPLAY").is_some() {
@@ -592,6 +608,7 @@ impl SessionControl {
             inject_seq: std::sync::atomic::AtomicU64::new(0),
             close_tx,
             node_states: DashMap::new(),
+            node_state_tx,
             flush_audio_tx: RwLock::new(None),
             capabilities: DashMap::new(),
             media_clocks: DashMap::new(),
@@ -629,12 +646,34 @@ impl SessionControl {
     /// coordinate with the data plane separately — this is a best-effort
     /// toggle, not a barrier.
     pub fn set_node_state(&self, node_id: impl Into<String>, state: NodeState) {
-        self.node_states.insert(node_id.into(), state);
+        let node_id = node_id.into();
+        let prev = self.node_states.insert(node_id.clone(), state);
+        // Only announce genuine transitions. Re-asserting the current state
+        // is common (a client resending its desired state on reconnect) and
+        // must not make a gated source tear down and re-acquire its device.
+        if prev != Some(state) {
+            let _ = self.node_state_tx.send((node_id, state));
+        }
     }
 
     /// Reset a node to the default `Enabled` state (removes the override).
     pub fn clear_node_state(&self, node_id: &str) {
-        self.node_states.remove(node_id);
+        let prev = self.node_states.remove(node_id).map(|(_, s)| s);
+        if prev.is_some() && prev != Some(NodeState::Enabled) {
+            let _ = self
+                .node_state_tx
+                .send((node_id.to_string(), NodeState::Enabled));
+        }
+    }
+
+    /// Subscribe to node-state transitions as `(node_id, new_state)`.
+    ///
+    /// Emits only on an actual change of state. Listeners that care about a
+    /// single node must filter by `node_id` themselves — one channel carries
+    /// the whole session so a source node does not need to be registered
+    /// anywhere to be reachable.
+    pub fn subscribe_node_state(&self) -> broadcast::Receiver<(String, NodeState)> {
+        self.node_state_tx.subscribe()
     }
 
     /// Current state for a node. Nodes without an explicit override are
@@ -1916,5 +1955,72 @@ mod tests {
             missing.len(),
             missing,
         );
+    }
+
+    /// A node-state change is announced to subscribers. This is what lets
+    /// a source node — which has no input rail and therefore never sees
+    /// the router's per-packet state check — react to a gate transition.
+    #[tokio::test]
+    async fn node_state_change_is_broadcast() {
+        let ctrl = SessionControl::new("sess-ns");
+        let mut rx = ctrl.subscribe_node_state();
+
+        ctrl.set_node_state("mic", NodeState::Disabled);
+        let (id, state) = rx.recv().await.expect("transition delivered");
+        assert_eq!(id, "mic");
+        assert_eq!(state, NodeState::Disabled);
+    }
+
+    /// Re-asserting the state a node is already in must NOT emit. A
+    /// spurious transition would make a gated source tear down and
+    /// re-acquire its capture device for nothing.
+    #[tokio::test]
+    async fn redundant_node_state_set_does_not_broadcast() {
+        let ctrl = SessionControl::new("sess-ns2");
+        ctrl.set_node_state("mic", NodeState::Bypass);
+
+        let mut rx = ctrl.subscribe_node_state();
+        ctrl.set_node_state("mic", NodeState::Bypass);
+        ctrl.set_node_state("mic", NodeState::Enabled);
+
+        // Only the genuine Bypass->Enabled change should arrive.
+        let (id, state) = rx.recv().await.expect("real transition delivered");
+        assert_eq!(id, "mic");
+        assert_eq!(
+            state,
+            NodeState::Enabled,
+            "redundant set must not have been broadcast"
+        );
+    }
+
+    /// Clearing an overridden node reports the return to Enabled, so a
+    /// gated source reopens rather than being stranded closed.
+    #[tokio::test]
+    async fn clear_node_state_broadcasts_return_to_enabled() {
+        let ctrl = SessionControl::new("sess-ns3");
+        ctrl.set_node_state("mic", NodeState::Disabled);
+
+        let mut rx = ctrl.subscribe_node_state();
+        ctrl.clear_node_state("mic");
+
+        let (id, state) = rx.recv().await.expect("clear delivered");
+        assert_eq!(id, "mic");
+        assert_eq!(state, NodeState::Enabled);
+        assert_eq!(ctrl.node_state("mic"), NodeState::Enabled);
+    }
+
+    /// Clearing a node that was never overridden is a no-op, not a
+    /// transition.
+    #[tokio::test]
+    async fn clear_unset_node_state_does_not_broadcast() {
+        let ctrl = SessionControl::new("sess-ns4");
+        let mut rx = ctrl.subscribe_node_state();
+
+        ctrl.clear_node_state("never-set");
+        ctrl.set_node_state("mic", NodeState::Disabled);
+
+        // The first thing we see must be the real change, not the clear.
+        let (id, _) = rx.recv().await.expect("delivered");
+        assert_eq!(id, "mic");
     }
 }

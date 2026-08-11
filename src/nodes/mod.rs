@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 // Sub-modules
 pub mod audio;
+pub mod audio_capture_source;
 pub mod avatar;
 pub mod builder;
 pub mod calculator;
@@ -237,8 +238,9 @@ pub use ports::{InputPort, OutputPort, PortKind, TimestampedSnapshot};
 pub use provider::{iter_providers, provider_count, NodeProvider};
 pub use registry::{CompositeRegistry, NodeFactory as NodeFactoryTrait, RuntimeHint};
 pub use streaming_node::{
-    AsyncNodeWrapper, AsyncStreamingNode, InitializeContext, PacingNature, StreamingNode,
-    StreamingNodeFactory, StreamingNodeRegistry, SyncNodeWrapper, SyncStreamingNode, Tick,
+    AsyncNodeWrapper, AsyncStreamingNode, CaptureGate, InitializeContext, NodeGateState,
+    PacingNature, StreamingNode, StreamingNodeFactory, StreamingNodeRegistry, SyncNodeWrapper,
+    SyncStreamingNode, Tick,
 };
 
 // Read-trait surface lives in `remotemedia-traits`. Re-exported from

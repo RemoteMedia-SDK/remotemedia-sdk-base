@@ -1606,6 +1606,110 @@ impl SessionRouter {
                 }));
             }
 
+            // Gated capture lifecycle. A node declaring
+            // `CaptureGate::Gated` owns an exclusive host device that must
+            // not be held while the node is disabled — so device ownership
+            // follows the control-bus node state rather than the session
+            // lifetime, and a warm/parked session holds no microphone.
+            //
+            // The gate always starts Closed, regardless of the node's
+            // current control-bus state: coming up open would defeat the
+            // entire point of parking a session ahead of use.
+            let gate_cell: Option<Arc<crate::transport::pacer::GateCell>> = {
+                use crate::nodes::CaptureGate;
+                if node_ref.capture_gate() == CaptureGate::Gated {
+                    Some(Arc::new(crate::transport::pacer::GateCell::new_closed()))
+                } else {
+                    None
+                }
+            };
+
+            // Gate driver: translate node-state transitions into awaited
+            // device acquire/release calls.
+            //
+            // This is separate from the router's per-packet node-state
+            // check below, which only suppresses *data*. A source has no
+            // input rail, so it would never observe a state change on that
+            // path — and merely dropping a disabled source's output would
+            // leave the microphone held while the user isn't talking.
+            let gate_task: Option<tokio::task::JoinHandle<()>> = match (&gate_cell, &control) {
+                (Some(cell), Some(ctrl)) => {
+                    use crate::nodes::NodeGateState;
+                    use crate::transport::session_control::NodeState;
+                    let mut rx = ctrl.subscribe_node_state();
+                    let cell = Arc::clone(cell);
+                    let node_for_gate = Arc::clone(&node);
+                    let gate_node_id = main_node_id.clone();
+                    let gate_session_id = main_session_id.clone();
+                    Some(tokio::spawn(async move {
+                        loop {
+                            let (changed_id, state) = match rx.recv().await {
+                                Ok(v) => v,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                // A lagged receiver means we missed
+                                // transitions. The current state is still
+                                // authoritative, so resync rather than
+                                // give up — dropping out here would strand
+                                // the device open.
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    tracing::warn!(
+                                        node_id = %gate_node_id,
+                                        skipped = n,
+                                        "gate driver lagged; resyncing from current node state"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if changed_id != gate_node_id {
+                                continue;
+                            }
+                            let want = match state {
+                                NodeState::Enabled => NodeGateState::Open,
+                                NodeState::Bypass => NodeGateState::Muted,
+                                NodeState::Disabled => NodeGateState::Closed,
+                            };
+                            let prev = cell.get();
+                            if prev == want {
+                                continue;
+                            }
+
+                            // Only cross the device boundary when the
+                            // *device* requirement changes. Open->Muted
+                            // keeps the handle, so a PTT client can mute
+                            // and unmute without paying acquisition
+                            // latency on the press path.
+                            if !prev.holds_device() && want.holds_device() {
+                                if let Err(e) = node_for_gate.on_gate_open().await {
+                                    tracing::error!(
+                                        session_id = %gate_session_id,
+                                        node_id = %gate_node_id,
+                                        "gate open failed: {}", e
+                                    );
+                                    // Leave the gate closed: a failed
+                                    // acquire must not look like a live
+                                    // capture to the pacer.
+                                    continue;
+                                }
+                            } else if prev.holds_device() && !want.holds_device() {
+                                if let Err(e) = node_for_gate.on_gate_close().await {
+                                    tracing::error!(
+                                        session_id = %gate_session_id,
+                                        node_id = %gate_node_id,
+                                        "gate close failed: {}", e
+                                    );
+                                    // Fall through and mark it closed
+                                    // anyway — a device we failed to
+                                    // release cleanly is still one we
+                                    // must stop reading from.
+                                }
+                            }
+                            cell.set(want);
+                        }
+                    }))
+                }
+                _ => None,
+            };
+
             // Pacer wiring: delegate to `crate::transport::pacer`.
             //
             // - `SourceWall(hz)` → `WallTickSource(hz)`. Headless,
@@ -1658,7 +1762,7 @@ impl SessionRouter {
                     PacingNature::SourceWall(_) | PacingNature::Reactive => None,
                 };
                 source.map(|src| {
-                    let pacer = Pacer::new(
+                    let mut pacer = Pacer::new(
                         main_node_id.clone(),
                         Arc::clone(&node),
                         bound_ctx.clone(),
@@ -1667,6 +1771,9 @@ impl SessionRouter {
                         OnMiss::default(),
                     )
                     .with_perf(perf.clone());
+                    if let Some(cell) = &gate_cell {
+                        pacer = pacer.with_gate(Arc::clone(cell));
+                    }
                     pacer.spawn()
                 })
             };
@@ -2019,6 +2126,25 @@ impl SessionRouter {
             // shuts down.
             if let Some(h) = pacer_handle {
                 h.abort();
+            }
+            // Gated-source teardown. Stop the gate driver, then release
+            // the device if the gate was left open — a torn-down session
+            // must not leak a held microphone (spec: teardown with the
+            // gate open releases the device).
+            if let Some(h) = gate_task {
+                h.abort();
+            }
+            if let Some(cell) = &gate_cell {
+                if cell.get().holds_device() {
+                    if let Err(e) = node.on_gate_close().await {
+                        tracing::warn!(
+                            session_id = %main_session_id,
+                            node_id = %main_node_id,
+                            "gate close on teardown failed: {}", e
+                        );
+                    }
+                    cell.set(crate::nodes::NodeGateState::Closed);
+                }
             }
             // Filter task ends when input_rx closes (its sender drops
             // after the last source emits None). Await it so we don't

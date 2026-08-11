@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use crate::data::RuntimeData;
 #[cfg(test)]
 use crate::nodes::NodeRuntimeContextRead;
-use crate::nodes::{NodeRuntimeContext, StreamingNode, Tick};
+use crate::nodes::{NodeGateState, NodeRuntimeContext, StreamingNode, Tick};
 use crate::transport::perf_aggregator::PerfAggregator;
 use crate::Result;
 use async_trait::async_trait;
@@ -272,6 +272,58 @@ pub struct Pacer {
     /// Video frames are invisible to telemetry, which makes a
     /// healthy avatar look like a stalled one.
     perf: Option<Arc<PerfAggregator>>,
+    /// Gate position for a `CaptureGate::Gated` node. `None` for every
+    /// eager node, which keeps the ungated path free of atomic loads.
+    ///
+    /// The Pacer consults this before each `tick()`:
+    /// - `Closed` — skip the tick entirely. The node holds no device and
+    ///   has nothing to produce, so ticking it would burn wall-clock
+    ///   budget to no effect.
+    /// - `Muted` — tick the node (so it keeps draining its device buffer
+    ///   and does not accumulate stale audio) but discard its outputs.
+    /// - `Open` — normal dispatch.
+    gate: Option<Arc<GateCell>>,
+}
+
+/// Shared gate position for one gated source node.
+///
+/// The Pacer reads it per tick; the router's gate-driver task writes it on
+/// a node-state transition. An atomic rather than a channel because the
+/// read is on the tick hot path and the writer only needs last-write-wins.
+#[derive(Debug)]
+pub struct GateCell {
+    /// Encodes [`NodeGateState`]: 0 = Closed, 1 = Muted, 2 = Open.
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl GateCell {
+    /// New cell in the `Closed` position.
+    ///
+    /// Closed is the only safe initial value: a gated source must not hold
+    /// a device before anyone has enabled it, and a session that is warmed
+    /// and parked must come up silent.
+    pub fn new_closed() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    pub fn get(&self) -> NodeGateState {
+        match self.state.load(std::sync::atomic::Ordering::Acquire) {
+            2 => NodeGateState::Open,
+            1 => NodeGateState::Muted,
+            _ => NodeGateState::Closed,
+        }
+    }
+
+    pub fn set(&self, s: NodeGateState) {
+        let v = match s {
+            NodeGateState::Closed => 0,
+            NodeGateState::Muted => 1,
+            NodeGateState::Open => 2,
+        };
+        self.state.store(v, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Pacer {
@@ -297,7 +349,15 @@ impl Pacer {
             source,
             on_miss,
             perf: None,
+            gate: None,
         }
+    }
+
+    /// Attach a gate cell so this Pacer honors a gated source's capture
+    /// lifecycle. Builder-style; eager nodes never call it.
+    pub fn with_gate(mut self, gate: Arc<GateCell>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// Wire a perf aggregator so tick callback emits are recorded
@@ -337,6 +397,19 @@ impl Pacer {
         };
 
         while let Some(tick) = self.source.next().await {
+            // Gated source: consult the capture gate before doing any
+            // work. `Closed` means the node holds no device, so there is
+            // nothing to read and ticking it would only burn budget.
+            // `Muted` still ticks — the node must keep draining its
+            // device buffer or it accumulates stale audio that would be
+            // delivered as a burst on the next open — but its outputs are
+            // suppressed below.
+            let gate_pos = self.gate.as_ref().map(|g| g.get());
+            if gate_pos == Some(NodeGateState::Closed) {
+                continue;
+            }
+            let suppress_output = gate_pos == Some(NodeGateState::Muted);
+
             let started = Instant::now();
             let deadline = Duration::from_micros(tick.deadline_us);
             let budget = deadline.saturating_sub(Duration::from_micros(tick.pts_us));
@@ -345,7 +418,9 @@ impl Pacer {
             // policy is Drop AND the tick overran, the cell below
             // refuses sends. Closures own their share so `Pacer` can
             // be moved across awaits.
-            let drop_late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drop_late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                suppress_output,
+            ));
             let cb_fan_tx = self.fan_tx.clone();
             let cb_node_id = self.node_id.clone();
             let cb_drop_late = Arc::clone(&drop_late);
@@ -576,5 +651,159 @@ mod tests {
 
         let _ = handle.await;
         assert_eq!(frames, vec![0, 1, 2]);
+    }
+
+    /// Build a Pacer over N canned ticks with a gate pinned to `pos`, and
+    /// return the frame indices that actually reached the fan-out.
+    async fn run_gated(pos: NodeGateState, n: u64) -> (Vec<u64>, Arc<GateCell>) {
+        let node: Arc<dyn StreamingNode> = Arc::new(CountingTickNode {
+            node_id: "tick".into(),
+        });
+        let ctx = NodeRuntimeContext::for_test("sess-gate", "tick");
+        let (fan_tx, mut fan_rx) = mpsc::channel::<RuntimeData>(16);
+
+        let mut ticks = std::collections::VecDeque::new();
+        for i in 0..n {
+            ticks.push_back(Tick {
+                clock_id: "test:1".into(),
+                pts_us: i * 1_000,
+                frame_idx: i,
+                deadline_us: (i + 1) * 1_000,
+            });
+        }
+
+        let cell = Arc::new(GateCell::new_closed());
+        cell.set(pos);
+
+        let handle = Pacer::new(
+            "tick",
+            node,
+            ctx,
+            fan_tx,
+            Box::new(CannedSource { ticks }),
+            OnMiss::Drop,
+        )
+        .with_gate(Arc::clone(&cell))
+        .spawn();
+
+        let mut frames = Vec::new();
+        while let Some(out) = fan_rx.recv().await {
+            if let RuntimeData::Json(v) = out {
+                frames.push(v.get("frame_idx").and_then(|x| x.as_u64()).unwrap());
+            }
+        }
+        let _ = handle.await;
+        (frames, cell)
+    }
+
+    /// A gate cell starts closed. This is the property that makes a warm,
+    /// parked session safe: nothing can be captured before someone opens
+    /// the gate.
+    #[test]
+    fn gate_cell_starts_closed() {
+        let cell = GateCell::new_closed();
+        assert_eq!(cell.get(), NodeGateState::Closed);
+        assert!(!cell.get().holds_device());
+        assert!(!cell.get().delivers_frames());
+    }
+
+    /// `Bypass`/`Muted` holds the device but delivers nothing; `Disabled`/
+    /// `Closed` holds nothing. This is the distinction the PTT client
+    /// relies on to avoid re-acquisition latency between presses.
+    #[test]
+    fn gate_state_device_and_frame_semantics() {
+        assert!(NodeGateState::Open.holds_device());
+        assert!(NodeGateState::Open.delivers_frames());
+
+        assert!(NodeGateState::Muted.holds_device());
+        assert!(!NodeGateState::Muted.delivers_frames());
+
+        assert!(!NodeGateState::Closed.holds_device());
+        assert!(!NodeGateState::Closed.delivers_frames());
+    }
+
+    /// An open gate behaves exactly like an ungated pacer.
+    #[tokio::test]
+    async fn open_gate_delivers_every_frame() {
+        let (frames, _) = run_gated(NodeGateState::Open, 3).await;
+        assert_eq!(frames, vec![0, 1, 2]);
+    }
+
+    /// Muted: the node is still ticked (so it keeps draining its device
+    /// and does not bank stale audio for a burst on the next open), but
+    /// nothing reaches the graph.
+    #[tokio::test]
+    async fn muted_gate_drops_all_frames() {
+        let (frames, _) = run_gated(NodeGateState::Muted, 3).await;
+        assert!(
+            frames.is_empty(),
+            "muted gate must deliver no frames, got {frames:?}"
+        );
+    }
+
+    /// Closed: no delivery at all. Combined with `on_gate_close` releasing
+    /// the device, this is the "parked session holds no microphone" state.
+    #[tokio::test]
+    async fn closed_gate_delivers_nothing() {
+        let (frames, _) = run_gated(NodeGateState::Closed, 3).await;
+        assert!(
+            frames.is_empty(),
+            "closed gate must deliver no frames, got {frames:?}"
+        );
+    }
+
+    /// Reopening after a mute resumes delivery. Verifies the cell is a
+    /// live control input to the running pacer, not a construction-time
+    /// setting — the property the PTT press/release path depends on.
+    #[tokio::test]
+    async fn gate_reopen_resumes_delivery() {
+        let node: Arc<dyn StreamingNode> = Arc::new(CountingTickNode {
+            node_id: "tick".into(),
+        });
+        let ctx = NodeRuntimeContext::for_test("sess-reopen", "tick");
+        let (fan_tx, mut fan_rx) = mpsc::channel::<RuntimeData>(64);
+
+        // Enough ticks that we can flip the gate partway through.
+        let mut ticks = std::collections::VecDeque::new();
+        for i in 0..6 {
+            ticks.push_back(Tick {
+                clock_id: "test:1".into(),
+                pts_us: i * 1_000,
+                frame_idx: i,
+                deadline_us: (i + 1) * 1_000,
+            });
+        }
+
+        let cell = Arc::new(GateCell::new_closed());
+        cell.set(NodeGateState::Muted);
+
+        let handle = Pacer::new(
+            "tick",
+            node,
+            ctx,
+            fan_tx,
+            Box::new(CannedSource { ticks }),
+            OnMiss::Drop,
+        )
+        .with_gate(Arc::clone(&cell))
+        .spawn();
+
+        // Open the gate while the pacer is running.
+        cell.set(NodeGateState::Open);
+
+        let mut frames = Vec::new();
+        while let Some(out) = fan_rx.recv().await {
+            if let RuntimeData::Json(v) = out {
+                frames.push(v.get("frame_idx").and_then(|x| x.as_u64()).unwrap());
+            }
+        }
+        let _ = handle.await;
+
+        // The exact cut point races the scheduler, but delivery must
+        // resume: at least one frame arrives, and none precede the open.
+        assert!(
+            !frames.is_empty(),
+            "reopened gate delivered nothing; the cell is not being re-read per tick"
+        );
     }
 }

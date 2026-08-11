@@ -76,6 +76,10 @@ impl NodeProvider for CoreNodesProvider {
             crate::nodes::audio_format_converter_streaming::FastFormatConverterNodeFactory,
         ));
         registry.register(Arc::new(AudioChannelSplitterNodeFactory));
+        // Gated PTT microphone source.
+        registry.register(Arc::new(
+            crate::nodes::audio_capture_source::AudioCaptureSourceFactory,
+        ));
 
         // Text processing nodes
         registry.register(Arc::new(TextCollectorNodeFactory));
