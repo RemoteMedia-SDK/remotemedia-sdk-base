@@ -722,10 +722,37 @@ impl RtpOutboundMediaSession {
     /// the queue drains. Publish them with
     /// `SessionControl::publish_audio_released`.
     pub fn take_release_reports(&mut self, member: &str) -> Vec<AudioReleased> {
-        self.reports
-            .drain(..)
-            .map(|report| report.for_member(member, None))
+        let reports = std::mem::take(&mut self.reports);
+        reports
+            .into_iter()
+            .map(|report| {
+                let queued = self.queued_duration_of(&report.turn_id);
+                report.for_member_queued(member, None, Some(queued))
+            })
             .collect()
+    }
+
+    /// Audio of `turn_id` not yet taken as packets: whole inputs waiting,
+    /// and the assembler's samples while it holds any of the turn.
+    fn queued_duration_of(&self, turn_id: &str) -> std::time::Duration {
+        let of_turn =
+            |tag: &Option<TurnTag>| tag.as_ref().is_some_and(|tag| &*tag.turn_id == turn_id);
+        let mut samples: usize = self
+            .waiting
+            .iter()
+            .map(|waiting| match waiting {
+                Waiting::Audio(tag, samples) if of_turn(tag) => samples.len(),
+                _ => 0,
+            })
+            .sum();
+        if self.segments.has_turn(turn_id) {
+            samples += self.pcm.queued_samples();
+        }
+        if self.expected_samples_per_frame == 0 {
+            return std::time::Duration::ZERO;
+        }
+        self.frame_duration
+            .mul_f64(samples as f64 / self.expected_samples_per_frame as f64)
     }
 
     /// Encode and serialize the next complete frame under the session policy.

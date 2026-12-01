@@ -433,6 +433,7 @@ impl Rig {
             flushed,
             drained,
             stream_id: None,
+            queued_ms: None,
         }))
         .await;
     }
@@ -456,6 +457,7 @@ impl Rig {
             flushed,
             drained,
             stream_id: None,
+            queued_ms: None,
         });
     }
 }
@@ -2658,6 +2660,7 @@ async fn a_frame_of_the_relays_shape_from_a_member_is_not_a_media_event() {
         flushed: false,
         drained: false,
         stream_id: None,
+        queued_ms: None,
     });
     rig.send(
         crate::nodes::member_media::relay_frame(&report),
@@ -2784,6 +2787,7 @@ async fn the_relay_sends_the_ready_members_the_events_and_the_ready_members_agai
         flushed: false,
         drained: false,
         stream_id: None,
+        queued_ms: None,
     };
     control.publish_audio_released(report.clone());
     assert_eq!(

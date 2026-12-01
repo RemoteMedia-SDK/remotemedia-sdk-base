@@ -60,6 +60,8 @@ mod source_completion_tests;
 #[cfg(test)]
 mod source_drain_tests;
 #[cfg(test)]
+mod speech_pacing_tests;
+#[cfg(test)]
 mod task_failure_tests;
 
 use crate::capabilities::ResolutionContext;
@@ -539,6 +541,37 @@ struct PipelineTasks {
     lifecycle: tokio::sync::broadcast::Sender<ParticipantEvent>,
     /// All spawned tasks (main + fan-out per node). Awaited on shutdown.
     tasks: TaskGroup,
+}
+
+/// Count audio a node emitted for a turn in the session's speech ledger
+/// (openspec: add-speech-playout-pacing, D2). The ledger keeps only the
+/// turn's speech source, the first node to emit audio for it.
+fn record_speech(
+    control: &SessionControl,
+    node_id: &str,
+    origin: &crate::transport::origin::Origin,
+    data: &RuntimeData,
+) {
+    let RuntimeData::Audio {
+        samples,
+        sample_rate,
+        channels,
+        ..
+    } = data
+    else {
+        return;
+    };
+    if *sample_rate == 0 || samples.is_empty() {
+        return;
+    }
+    let Some(tag) = crate::transport::turn_audio::TurnTag::from_metadata(origin.fields()) else {
+        return;
+    };
+    let frames = samples.len() as f64 / f64::from((*channels).max(1));
+    let duration = std::time::Duration::from_secs_f64(frames / f64::from(*sample_rate));
+    control
+        .speech_ledger()
+        .audio_produced(node_id, &tag, duration, std::time::Instant::now());
 }
 
 /// Whether the runtime drives a node with this nature from a clock.
@@ -2319,6 +2352,9 @@ impl SessionRouter {
                         }
                     }
                     tel.node(node_idx).outputs.fetch_add(1, RELAXED);
+                    if let (Some(ctrl), Some(origin)) = (&fan_control, origin.as_deref()) {
+                        record_speech(ctrl, &fan_node_id, origin, &out);
+                    }
                     let kept = match &fan_control {
                         Some(ctrl) => {
                             let who = origin.as_deref().map(|origin| origin.id());

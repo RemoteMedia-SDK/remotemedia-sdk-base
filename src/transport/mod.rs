@@ -56,6 +56,7 @@ pub mod session_control;
 pub mod session_recorder;
 pub mod session_router;
 pub mod shared_session;
+pub mod speech_ledger;
 pub mod turn_audio;
 pub mod warm_session_pool;
 

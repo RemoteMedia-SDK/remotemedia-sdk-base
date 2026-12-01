@@ -117,6 +117,7 @@ impl Script {
             flushed,
             drained,
             stream_id: None,
+            queued_ms: None,
         };
         self.core.on_track_released(&report, &mut self.seen.0);
     }
@@ -703,6 +704,7 @@ fn a_settled_turn_waits_for_the_members_own_audio() {
         flushed: false,
         drained,
         stream_id: None,
+        queued_ms: None,
     };
     script
         .core
