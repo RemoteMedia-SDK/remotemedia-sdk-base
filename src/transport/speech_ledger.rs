@@ -49,6 +49,8 @@ const IDLE_QUEUE_MS: f64 = 60.0;
 /// A member's release count advances in real time between its reports for
 /// at most this long after the last one.
 const EXTRAPOLATE_MS: f64 = 150.0;
+/// An earlier turn with no release report for this long has finished.
+const STALE_MS: f64 = 1000.0;
 
 /// Starting values, used until the session has measured its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,8 +76,9 @@ impl Default for LatencyDefaults {
 /// What a turn's output is doing now.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PlayoutView {
-    /// Audio produced for the turn and not yet released, for the member
-    /// with the least queued.
+    /// Audio produced and not yet released ahead of the turn's next chunk:
+    /// the turn's own and that of earlier turns still playing, for the
+    /// member with the least queued.
     pub queued_ms: f64,
     /// Expected audio of the chunks sent with no audio yet.
     pub in_flight_ms: f64,
@@ -352,6 +355,54 @@ impl State {
         }
     }
 
+    /// Audio of one turn produced and not yet released. With release
+    /// reports: produced less the most any member has released, advanced in
+    /// real time between reports. An earlier turn whose reports have stopped
+    /// for `STALE_MS` is done (what is left was trimmed on the way, never
+    /// sent); one with no report yet plays on the virtual clock. Without
+    /// reports, the virtual clock.
+    fn turn_queued(turn: &Turn, current: bool, reports: bool, now: Instant) -> f64 {
+        if turn.flushed || turn.produced_ms <= 0.0 {
+            return 0.0;
+        }
+        let ms_since = |at: Instant| now.saturating_duration_since(at).as_secs_f64() * 1000.0;
+        let virtual_queued = || {
+            let played: f64 = turn
+                .playout
+                .iter()
+                .map(|&(start, ms)| ms_since(start).min(ms))
+                .sum();
+            (turn.produced_ms - played).max(0.0)
+        };
+        if !reports {
+            return virtual_queued();
+        }
+        if turn.members.is_empty() {
+            // Not on the network yet: all of it waits.
+            return if current {
+                turn.produced_ms
+            } else {
+                virtual_queued()
+            };
+        }
+        if !current && turn.members.values().all(|m| ms_since(m.at) > STALE_MS) {
+            return 0.0;
+        }
+        let released = turn
+            .members
+            .values()
+            .map(|m| {
+                let ahead = if m.playing {
+                    ms_since(m.at).min(EXTRAPOLATE_MS)
+                } else {
+                    0.0
+                };
+                m.released_ms + ahead
+            })
+            .fold(0.0, f64::max);
+        (turn.produced_ms - released).max(0.0)
+    }
+
     fn view_of(&mut self, at: usize, now: Instant) -> PlayoutView {
         let reports = self.reports;
         let turn = &self.turns[at];
@@ -362,31 +413,12 @@ impl State {
                 ..Default::default()
             };
         }
-        let queued_ms = if reports {
-            let released = turn
-                .members
-                .values()
-                .map(|m| {
-                    let ahead = if m.playing {
-                        (now.saturating_duration_since(m.at).as_secs_f64() * 1000.0)
-                            .min(EXTRAPOLATE_MS)
-                    } else {
-                        0.0
-                    };
-                    m.released_ms + ahead
-                })
-                .fold(0.0, f64::max);
-            (turn.produced_ms - released).max(0.0)
-        } else {
-            let played: f64 = turn
-                .playout
-                .iter()
-                .map(|&(start, ms)| {
-                    (now.saturating_duration_since(start).as_secs_f64() * 1000.0).min(ms)
-                })
-                .sum();
-            (turn.produced_ms - played).max(0.0)
-        };
+        // A turn's next chunk plays after everything queued before it, of
+        // this turn and of earlier turns still playing.
+        let queued_ms = (0..self.turns.len())
+            .map(|i| Self::turn_queued(&self.turns[i], i == at, reports, now))
+            .sum();
+        let turn = &self.turns[at];
         let in_flight: Vec<usize> = turn
             .chunks
             .iter()
@@ -577,7 +609,9 @@ impl SpeechLedger {
         if let Some(sample) = output_sample {
             let output = match state.output_ms {
                 None => sample,
-                Some(old) => sample.max(0.8 * old + 0.2 * sample),
+                // A decaying maximum that recovers from an outlier within a
+                // few chunks.
+                Some(old) => sample.max(0.5 * old + 0.5 * sample),
             };
             state.output_ms = Some(output);
             state.output_samples += 1;
@@ -775,6 +809,44 @@ mod tests {
         ledger.audio_produced("tts", &second, ms(2000), t0 + ms(500));
         ledger.released(&report("t", "alice", 2020, 1), t0 + ms(2290));
         assert_eq!(ledger.predict(20).samples.1, 1);
+    }
+
+    #[test]
+    fn an_earlier_turn_still_playing_is_queued_ahead_and_spoils_no_sample() {
+        let ledger = SpeechLedger::new();
+        let t0 = Instant::now();
+        let first = TurnTag::new("t", 0);
+        ledger.audio_produced("tts", &first, ms(5000), t0);
+        ledger.released(&report("t", "alice", 20, 0), t0 + ms(100));
+        // The next reply starts while 4.9 s of the last one is still to play.
+        let next = TurnTag::new("u", 0);
+        ledger.chunk_sent(&next, 20, t0 + ms(200));
+        let view = ledger.view("u", t0 + ms(200));
+        assert!(view.queued_ms > 4700.0, "{view:?}");
+        ledger.audio_produced("tts", &next, ms(1000), t0 + ms(300));
+        // Its first audio leaves once the last reply has played: queueing,
+        // not output latency.
+        ledger.released(&report("u", "alice", 20, 0), t0 + ms(5100));
+        assert_eq!(
+            ledger.predict(20).samples.1,
+            1,
+            "only the first turn's sample"
+        );
+        assert_eq!(ledger.predict(20).output_ms, 100.0);
+    }
+
+    #[test]
+    fn an_earlier_turn_whose_reports_stopped_is_done() {
+        let ledger = SpeechLedger::new();
+        let t0 = Instant::now();
+        // 1000 ms produced, 960 ms written: 40 ms was trimmed on the way.
+        ledger.audio_produced("tts", &TurnTag::new("t", 0), ms(1000), t0);
+        let mut last = report("t", "alice", 960, 0);
+        last.drained = true;
+        ledger.released(&last, t0 + ms(1000));
+        ledger.chunk_sent(&TurnTag::new("u", 0), 20, t0 + ms(1100));
+        assert_eq!(ledger.view("u", t0 + ms(1100)).queued_ms, 40.0);
+        assert_eq!(ledger.view("u", t0 + ms(2100)).queued_ms, 0.0);
     }
 
     #[test]
