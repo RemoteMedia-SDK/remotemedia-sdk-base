@@ -31,14 +31,23 @@ use crate::data::tag_text_str;
 use crate::data::{split_text_str, RuntimeData, TEXT_CHANNEL_DEFAULT};
 use crate::error::Error;
 use crate::nodes::text_collector::{extract_sentences, parse_boundary_chars};
-use crate::nodes::{StreamingNode, StreamingNodeFactory, SyncNodeWrapper, SyncStreamingNode};
-use crate::transport::session_control::{global_bus, ControlAddress, AUX_PORT_ENVELOPE_KEY};
+use crate::nodes::{
+    AsyncNodeWrapper, AsyncStreamingNode, Emitter, InitializeContext, InitializeContextRead,
+    NodeRuntimeContextRead, StreamingNode, StreamingNodeFactory, SyncNodeWrapper,
+    SyncStreamingNode,
+};
+use crate::transport::origin::Origin;
+use crate::transport::session_control::{
+    global_bus, ControlAddress, SessionControl, AUX_PORT_ENVELOPE_KEY,
+};
+use crate::transport::speech_ledger::{LatencyDefaults, SpeechLedger};
+use crate::transport::turn_audio::TurnTag;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Configuration for the conversation coordinator.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -73,6 +82,47 @@ pub struct ConversationCoordinatorConfig {
     /// for hard boundaries as before.
     #[serde(alias = "firstChunkMinChars")]
     pub first_chunk_min_chars: usize,
+
+    /// When reply text goes to TTS (openspec: add-speech-playout-pacing).
+    ///
+    /// - `"sentence"` (default): each sentence as soon as it completes.
+    /// - `"playout"`: held while speech is queued for the listener. The
+    ///   coordinator tags every chunk with its turn and chunk index and reads
+    ///   the session's speech ledger: the audio queued and in flight for the
+    ///   turn, and the measured time a chunk takes to reach the network. Once
+    ///   that queue falls below the time to get the next chunk out plus
+    ///   `margin_ms`, every complete sentence goes out as one chunk. A
+    ///   sentence is cut, at a clause boundary, only when none is complete,
+    ///   the output needs text and the sentence has not ended within
+    ///   `cut_grace_ms`. The end of the turn sends what is left.
+    pub pacing: PacingMode,
+
+    /// Playout pacing: send this much (ms) before the queue would run dry.
+    #[serde(alias = "marginMs")]
+    pub margin_ms: u64,
+
+    /// Playout pacing: how long (ms) an output that needs text waits for an
+    /// unfinished sentence to end before cutting it at a clause boundary.
+    #[serde(alias = "cutGraceMs")]
+    pub cut_grace_ms: u64,
+
+    /// Playout pacing: the shortest clause cut, in characters (`0` never
+    /// cuts a sentence).
+    #[serde(alias = "minCutChars")]
+    pub min_cut_chars: usize,
+
+    /// Playout pacing, until measured: text sent to first audio (ms).
+    #[serde(alias = "initialSynthesisMs")]
+    pub initial_synthesis_ms: u64,
+
+    /// Playout pacing, until measured: first audio produced to first audio
+    /// on the network (ms).
+    #[serde(alias = "initialOutputMs")]
+    pub initial_output_ms: u64,
+
+    /// Playout pacing, until measured: audio per spoken character (ms).
+    #[serde(alias = "initialMsPerChar")]
+    pub initial_ms_per_char: f64,
 
     /// LLM-silence watchdog (ms). If no LLM token arrives within this
     /// window while the agent is thinking/speaking, emit a synthetic
@@ -115,8 +165,167 @@ impl Default for ConversationCoordinatorConfig {
             user_speech_debounce_ms: 150,
             barge_in_targets: vec!["llm".to_string(), "audio".to_string()],
             first_chunk_min_chars: 0,
+            pacing: PacingMode::Sentence,
+            margin_ms: 150,
+            cut_grace_ms: 250,
+            min_cut_chars: 25,
+            initial_synthesis_ms: 300,
+            initial_output_ms: 300,
+            initial_ms_per_char: 70.0,
         }
     }
+}
+
+/// When the coordinator sends reply text to TTS.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum PacingMode {
+    /// Each sentence as soon as it completes.
+    #[default]
+    Sentence,
+    /// Held while speech is queued, sent by the measured playout.
+    Playout,
+}
+
+/// Clause boundaries a starving output may cut a sentence at.
+const CLAUSE_CHARS: &[char] = &[',', ';', ':', '—', '–'];
+
+/// With no clause boundary in a starving buffer, cut at a word boundary
+/// only once the buffer holds this many times the minimum cut: a long
+/// clause with no punctuation would otherwise starve the output.
+const WORD_CUT_FACTOR: usize = 3;
+
+/// Characters of `text` that are spoken: everything outside `[...]` spans
+/// (emotion tags), whitespace excluded.
+fn speakable_chars(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut n = 0usize;
+    for c in text.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && !c.is_whitespace() => n += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Cut `buf` for a starving output: after the last clause boundary that
+/// is followed by whitespace (so "1,000" is never cut), at or past
+/// `min_chars` characters and outside `[...]`. Failing that, and only
+/// when the buffer is long, after the last word. `None` leaves the buffer
+/// whole.
+fn split_at_clause(buf: &str, min_chars: usize) -> Option<(String, String)> {
+    if min_chars == 0 {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut clause_cut: Option<usize> = None;
+    let mut word_cut: Option<usize> = None;
+    let mut iter = buf.char_indices().enumerate().peekable();
+    while let Some((n, (idx, c))) = iter.next() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > 0 || n + 1 < min_chars {
+            continue;
+        }
+        let next_is_space = iter
+            .peek()
+            .map(|(_, (_, next))| next.is_whitespace())
+            .unwrap_or(false);
+        if CLAUSE_CHARS.contains(&c) && next_is_space {
+            clause_cut = Some(idx + c.len_utf8());
+        } else if c.is_whitespace() {
+            word_cut = Some(idx);
+        }
+    }
+    let long = buf.chars().count() >= min_chars * WORD_CUT_FACTOR;
+    let at = clause_cut.or(if long { word_cut } else { None })?;
+    let prefix = buf[..at].trim().to_string();
+    if prefix.is_empty() {
+        return None;
+    }
+    Some((prefix, buf[at..].to_string()))
+}
+
+/// Playout pacing parameters.
+#[derive(Debug, Clone)]
+struct PlayoutRule {
+    margin_ms: f64,
+    cut_grace: Duration,
+    min_cut_chars: usize,
+    defaults: LatencyDefaults,
+}
+
+/// Text to send now.
+#[derive(Debug, PartialEq)]
+struct Release {
+    chunk: String,
+    rest: String,
+    /// The queue the send condition compared against (ms): the chunk's
+    /// predicted lead time plus the margin.
+    need_ms: f64,
+    /// The chunk ends inside a sentence.
+    cut: bool,
+}
+
+/// Playout-paced release (openspec: add-speech-playout-pacing, D4).
+/// `ahead_ms` is the turn's queued plus in-flight speech; `lead_ms(chars)`
+/// the predicted time for a chunk of `chars` spoken characters to reach the
+/// network. Every complete sentence goes once `ahead_ms` falls below the
+/// lead plus the margin. With none complete, the text is cut at a clause
+/// boundary once the output has needed text for `cut_grace` (the window
+/// opens `cut_grace` early, so the cut lands on time); `cut_since` keeps
+/// when it opened.
+#[allow(clippy::too_many_arguments)]
+fn release_playout(
+    buf: &str,
+    boundary_chars: &[char],
+    min_sentence_length: usize,
+    ahead_ms: f64,
+    now: Instant,
+    cut_since: &mut Option<Instant>,
+    rule: &PlayoutRule,
+    lead_ms: impl Fn(usize) -> f64,
+) -> Option<Release> {
+    let (sentences, rest) = extract_sentences(buf, boundary_chars, min_sentence_length);
+    if !sentences.is_empty() {
+        *cut_since = None;
+        let chunk = sentences.join(" ");
+        let need_ms = lead_ms(speakable_chars(&chunk)) + rule.margin_ms;
+        return (ahead_ms < need_ms).then_some(Release {
+            chunk,
+            rest,
+            need_ms,
+            cut: false,
+        });
+    }
+    let cut = split_at_clause(buf, rule.min_cut_chars);
+    let chars = speakable_chars(cut.as_ref().map_or(buf, |(prefix, _)| prefix.as_str()));
+    let need_ms = lead_ms(chars) + rule.margin_ms;
+    let grace_ms = rule.cut_grace.as_secs_f64() * 1000.0;
+    if chars == 0 || ahead_ms >= need_ms + grace_ms {
+        *cut_since = None;
+        return None;
+    }
+    let since = *cut_since.get_or_insert(now);
+    if now.saturating_duration_since(since) < rule.cut_grace || ahead_ms >= need_ms {
+        return None;
+    }
+    let (chunk, rest) = cut?;
+    *cut_since = None;
+    Some(Release {
+        chunk,
+        rest,
+        need_ms,
+        cut: true,
+    })
 }
 
 /// Turn-phase state machine.
@@ -174,6 +383,21 @@ struct CoordinatorState {
     /// the AgentThinking → AgentSpeaking transition (any real new-turn
     /// token means the cancelled stream has stopped draining).
     expect_stale_text_end: bool,
+    /// Playout pacing: the next chunk index of `chunk_turn`.
+    chunk_seq: u64,
+    /// The turn `chunk_seq` counts.
+    chunk_turn: u64,
+    /// Playout pacing: since when the output has needed text with no
+    /// sentence complete (the clause-cut grace window).
+    cut_since: Option<Instant>,
+    /// Playout pacing: the origin of the reply's text input, which its
+    /// chunks keep (with the turn tag added).
+    speech_origin: Option<Arc<Origin>>,
+    /// Playout pacing without a session (unit tests, unary use): a ledger
+    /// of its own, played back on its virtual clock.
+    local_ledger: Arc<SpeechLedger>,
+    /// The session's ledger has this node's starting values.
+    ledger_configured: bool,
 }
 
 impl Default for CoordinatorState {
@@ -186,6 +410,12 @@ impl Default for CoordinatorState {
             last_user_start_ms: 0,
             first_chunk_emitted: false,
             expect_stale_text_end: false,
+            chunk_seq: 0,
+            chunk_turn: 0,
+            cut_since: None,
+            speech_origin: None,
+            local_ledger: Arc::new(SpeechLedger::new()),
+            ledger_configured: false,
         }
     }
 }
@@ -196,6 +426,8 @@ pub struct ConversationCoordinatorNode {
     min_sentence_length: usize,
     yield_partial_on_end: bool,
     first_chunk_min_chars: usize,
+    /// Playout pacing; `None` for sentence pacing.
+    playout: Option<PlayoutRule>,
     llm_silence_timeout_ms: u64,
     user_speech_debounce_ms: u64,
     barge_in_targets: Vec<String>,
@@ -217,12 +449,33 @@ impl ConversationCoordinatorNode {
             min_sentence_length: config.min_sentence_length,
             yield_partial_on_end: config.yield_partial_on_end,
             first_chunk_min_chars: config.first_chunk_min_chars,
+            playout: (config.pacing == PacingMode::Playout).then(|| PlayoutRule {
+                margin_ms: config.margin_ms as f64,
+                cut_grace: Duration::from_millis(config.cut_grace_ms),
+                min_cut_chars: config.min_cut_chars,
+                defaults: LatencyDefaults {
+                    synthesis_ms: config.initial_synthesis_ms as f64,
+                    output_ms: config.initial_output_ms as f64,
+                    ms_per_char: config.initial_ms_per_char.max(0.0),
+                },
+            }),
             llm_silence_timeout_ms: config.llm_silence_timeout_ms,
             user_speech_debounce_ms: config.user_speech_debounce_ms,
             barge_in_targets: config.barge_in_targets,
             node_id,
             states: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Whether playout pacing is on.
+    fn paced(&self) -> bool {
+        self.playout.is_some()
+    }
+
+    /// The id a turn's chunks are tagged with: unique in the session, also
+    /// beside other nodes that tag turns.
+    fn turn_key(&self, turn_id: u64) -> String {
+        format!("{}:{}", self.node_id, turn_id)
     }
 
     fn now_ms() -> u64 {
@@ -343,27 +596,40 @@ fn turn_state_json(
     }))
 }
 
-impl SyncStreamingNode for ConversationCoordinatorNode {
-    fn node_type(&self) -> &str {
-        "ConversationCoordinatorNode"
-    }
+/// The sentinel that ends a reply's text.
+const TEXT_END: &str = "<|text_end|>";
 
-    fn process(&self, _data: RuntimeData) -> Result<RuntimeData, Error> {
-        Err(Error::Execution(
-            "ConversationCoordinatorNode requires streaming mode — \
-             callers must use process_streaming()"
-                .into(),
-        ))
-    }
+/// What one step of the coordinator sends downstream.
+struct Step {
+    /// Frames for the data path; with playout pacing each text chunk has
+    /// its turn tag.
+    out: Vec<(RuntimeData, Option<TurnTag>)>,
+    /// The origin of the reply's text input (playout pacing).
+    origin: Option<Arc<Origin>>,
+}
 
-    fn process_streaming(
+impl ConversationCoordinatorNode {
+    /// One input (`Some`), or a timer tick (`None`) under playout pacing.
+    /// `origin` is the input's; `control` the session's, when the caller
+    /// has it (otherwise it is looked up on the global bus).
+    fn step(
         &self,
-        data: RuntimeData,
-        session_id: Option<&str>,
-        callback: &mut dyn FnMut(RuntimeData) -> Result<(), Error>,
-    ) -> Result<usize, Error> {
-        let session_key = session_id.unwrap_or("default").to_string();
+        session_key: &str,
+        data: Option<&RuntimeData>,
+        origin: Option<Arc<Origin>>,
+        control: Option<&SessionControl>,
+    ) -> Step {
+        let session_key = session_key.to_string();
         let now = Self::now_ms();
+        let instant = Instant::now();
+        let bus_control = if control.is_none() && self.paced() {
+            global_bus().and_then(|bus| bus.get(&session_key))
+        } else {
+            None
+        };
+        let control = control.or(bus_control.as_deref());
+        let mut out: Vec<(RuntimeData, Option<TurnTag>)> = Vec::new();
+        let speech_origin;
 
         // Collect emissions under the lock, release, then fire callbacks.
         // `pending` carries frames meant for the downstream data path
@@ -395,10 +661,14 @@ impl SyncStreamingNode for ConversationCoordinatorNode {
             // synthetic `<|text_end|>`, flipping to Idle, and then
             // dropping every subsequent real token because the phase
             // gate rejects them.
-            if let RuntimeData::Text(raw) = &data {
+            if let Some(RuntimeData::Text(raw)) = data {
                 let (channel, _) = split_text_str(raw);
                 if channel == TEXT_CHANNEL_DEFAULT && state.phase.is_agent() {
                     state.last_llm_activity_ms = now;
+                }
+                // The reply's chunks keep the origin of its text.
+                if channel == TEXT_CHANNEL_DEFAULT && origin.is_some() {
+                    state.speech_origin = origin.clone();
                 }
             }
 
@@ -432,367 +702,451 @@ impl SyncStreamingNode for ConversationCoordinatorNode {
             }
 
             // ── Dispatch by payload shape ────────────────────────────
-            match &data {
-                RuntimeData::Json(value) => {
-                    // Aux-port envelope? (e.g. coordinator.in.reset)
-                    if let Some(port) = value.get(AUX_PORT_ENVELOPE_KEY).and_then(Value::as_str) {
-                        match port {
-                            "reset" => {
-                                let old_turn = state.turn_id;
-                                state.turn_id += 1;
-                                state.phase = Phase::Idle;
-                                state.text_buffer.clear();
-                                state.first_chunk_emitted = false;
-                                state.last_llm_activity_ms = 0;
-                                pending_tap.push(turn_state_json(
-                                    state.turn_id,
-                                    state.phase,
-                                    Some(old_turn),
-                                    Some("reset"),
-                                    now,
-                                ));
+            if let Some(data) = data {
+                match data {
+                    RuntimeData::Json(value) => {
+                        // Aux-port envelope? (e.g. coordinator.in.reset)
+                        if let Some(port) = value.get(AUX_PORT_ENVELOPE_KEY).and_then(Value::as_str)
+                        {
+                            match port {
+                                "reset" => {
+                                    let old_turn = state.turn_id;
+                                    state.turn_id += 1;
+                                    state.phase = Phase::Idle;
+                                    state.text_buffer.clear();
+                                    state.first_chunk_emitted = false;
+                                    state.last_llm_activity_ms = 0;
+                                    state.cut_since = None;
+                                    pending_tap.push(turn_state_json(
+                                        state.turn_id,
+                                        state.phase,
+                                        Some(old_turn),
+                                        Some("reset"),
+                                        now,
+                                    ));
+                                }
+                                "barge_in" => {
+                                    // Manual barge-in, not tied to a VAD
+                                    // onset — e.g. user clicked a UI
+                                    // button. Same semantics as the
+                                    // speech_start path when firing from
+                                    // an agent phase: advance turn, drop
+                                    // buffer, fan to target nodes.
+                                    // From non-agent phases this is a
+                                    // no-op on the state side but still
+                                    // publishes downstream so any in-
+                                    // flight residual output gets halted.
+                                    let old_turn = state.turn_id;
+                                    let was_agent = state.phase.is_agent();
+                                    if was_agent {
+                                        state.turn_id += 1;
+                                        state.phase = Phase::UserSpeaking;
+                                        state.text_buffer.clear();
+                                        state.first_chunk_emitted = false;
+                                        state.last_llm_activity_ms = 0;
+                                        state.last_user_start_ms = now;
+                                        state.expect_stale_text_end = true;
+                                        state.cut_since = None;
+                                        pending_tap.push(turn_state_json(
+                                            state.turn_id,
+                                            state.phase,
+                                            Some(old_turn),
+                                            None,
+                                            now,
+                                        ));
+                                    }
+                                    fire_barge = true;
+                                }
+                                other => {
+                                    tracing::debug!(
+                                        "[Coordinator] ignoring unknown aux port '{}'",
+                                        other
+                                    );
+                                }
                             }
-                            "barge_in" => {
-                                // Manual barge-in, not tied to a VAD
-                                // onset — e.g. user clicked a UI
-                                // button. Same semantics as the
-                                // speech_start path when firing from
-                                // an agent phase: advance turn, drop
-                                // buffer, fan to target nodes.
-                                // From non-agent phases this is a
-                                // no-op on the state side but still
-                                // publishes downstream so any in-
-                                // flight residual output gets halted.
-                                let old_turn = state.turn_id;
-                                let was_agent = state.phase.is_agent();
-                                if was_agent {
+                        } else if value.get("is_speech_start").is_some()
+                            || value.get("is_speech_end").is_some()
+                        {
+                            // VAD event.
+                            let is_start = value
+                                .get("is_speech_start")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let is_end = value
+                                .get("is_speech_end")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+
+                            if is_start {
+                                // Debounce only within an ongoing user
+                                // turn — i.e. VAD flutter during a single
+                                // onset should coalesce into one turn.
+                                // A speech_start arriving while the agent
+                                // is speaking is always treated as a
+                                // legit barge-in and must not be suppressed
+                                // by debounce.
+                                let in_user_turn = state.phase == Phase::UserSpeaking;
+                                let gap = now.saturating_sub(state.last_user_start_ms);
+                                let debounced = in_user_turn
+                                    && state.last_user_start_ms != 0
+                                    && gap < self.user_speech_debounce_ms;
+                                if !debounced {
+                                    let old_turn = state.turn_id;
+                                    let was_agent = state.phase.is_agent();
                                     state.turn_id += 1;
                                     state.phase = Phase::UserSpeaking;
                                     state.text_buffer.clear();
                                     state.first_chunk_emitted = false;
                                     state.last_llm_activity_ms = 0;
                                     state.last_user_start_ms = now;
-                                    state.expect_stale_text_end = true;
                                     pending_tap.push(turn_state_json(
                                         state.turn_id,
                                         state.phase,
-                                        Some(old_turn),
+                                        if was_agent { Some(old_turn) } else { None },
+                                        None,
+                                        now,
+                                    ));
+                                    // Only dispatch a server-side barge
+                                    // when we're actually cutting an
+                                    // active agent turn — firing on a
+                                    // fresh user turn from Idle would
+                                    // just be noise to the target nodes.
+                                    if was_agent {
+                                        fire_barge = true;
+                                        state.cut_since = None;
+                                        // Expect a possible drained
+                                        // `<|text_end|>` from the cancelled
+                                        // turn's LLM stream.
+                                        state.expect_stale_text_end = true;
+                                    }
+                                }
+                            } else if is_end && state.phase == Phase::UserSpeaking {
+                                state.phase = Phase::AgentThinking;
+                                state.last_llm_activity_ms = now;
+                                pending_tap.push(turn_state_json(
+                                    state.turn_id,
+                                    state.phase,
+                                    None,
+                                    None,
+                                    now,
+                                ));
+                            }
+                            // Any other VAD event (has_speech with no
+                            // start/end transition) is an observability
+                            // frame — we don't forward it downstream.
+                        } else {
+                            // Non-VAD Json. We don't know what it is; the
+                            // safe default is to DROP it rather than
+                            // passing it through — downstream TTS nodes
+                            // like Kokoro stringify whatever they see and
+                            // would happily speak a JSON blob. If a future
+                            // upstream node sends a legitimate Json frame
+                            // that TTS needs, we can whitelist it here.
+                            tracing::debug!(
+                                "[Coordinator] dropping unrecognized Json frame: {}",
+                                value
+                            );
+                        }
+                    }
+                    RuntimeData::Text(raw) => {
+                        // Channel-aware LLM text handling.
+                        let (channel, content) = split_text_str(raw);
+                        let has_text_end = content.contains("<|text_end|>");
+                        let cleaned = content.replace("<|text_end|>", "");
+
+                        if channel != TEXT_CHANNEL_DEFAULT {
+                            // UI / display / any non-default channel goes
+                            // ONLY to the control-bus side channel as a
+                            // structured envelope. If we forwarded it
+                            // downstream, Kokoro would pass the tagged
+                            // text through verbatim (including the
+                            // `\0\u{2}ui` channel header), the browser's
+                            // audio.out text subscriber would render it as
+                            // a caption, and the UI would show garbage.
+                            // The browser subscribes to `coordinator.out`
+                            // for display_text instead.
+                            //
+                            // Heartbeat: any LLM text — including reasoning
+                            // tokens emitted on the `think` channel by
+                            // Qwen3/DeepSeek-style models — counts as
+                            // activity for the silence watchdog. Without
+                            // this, a model spending 30+ s inside a
+                            // `<think>` block (no `delta.content` yet) was
+                            // killed prematurely by the watchdog and
+                            // produced no spoken reply.
+                            if state.phase.is_agent() && !cleaned.is_empty() {
+                                state.last_llm_activity_ms = now;
+                            }
+                            if !cleaned.is_empty() {
+                                pending_tap.push(RuntimeData::Json(serde_json::json!({
+                                    "kind": "display_text",
+                                    "channel": channel,
+                                    "text": cleaned,
+                                    "turn_id": state.turn_id,
+                                    "ts_ms": now,
+                                })));
+                            }
+                            // `<|text_end|>` carried on a non-default
+                            // channel is the LLM signalling end-of-UI-
+                            // stream. Swallow it — the coordinator
+                            // emits its own authoritative `<|text_end|>`
+                            // only when the tts-channel stream ends. We
+                            // also never forward an empty text frame.
+                        } else {
+                            // TTS channel: gated by phase. Transition into
+                            // AgentSpeaking on first meaningful text if we
+                            // were in AgentThinking.
+                            //
+                            // Wake-on-text exception (tool-relay path): if
+                            // we're sitting in IDLE and a fresh non-empty
+                            // TTS chunk arrives, the audio LLM has started
+                            // a second generation on the same logical turn
+                            // — typically the v4.1 `tool_result_speak`
+                            // relay fired by an instruct agent after the
+                            // ack's `<|text_end|>` already closed the
+                            // first generation. We re-arm into
+                            // AgentThinking (keeping `turn_id` the same)
+                            // so the relay's text flows through the normal
+                            // sentence-splitter + final `<|text_end|>` →
+                            // IDLE path, AND so a VAD speech_start during
+                            // the relay still triggers a real barge (the
+                            // barge branch only fires when leaving an
+                            // agent phase). The SPA's coordinator handler
+                            // defers `finalizeTurn` while a tool call is
+                            // in flight, so this AgentThinking-from-IDLE
+                            // transition doesn't open a phantom turn in
+                            // the UI — it continues the same one.
+                            //
+                            // Stale TTS text from a cancelled turn could
+                            // also trip this branch, but the
+                            // `expect_stale_text_end` flag (set on barge)
+                            // is already cleared on the AgentThinking →
+                            // AgentSpeaking transition below, so a barged
+                            // drain doesn't get mistaken for a relay.
+                            if state.phase == Phase::Idle && !cleaned.is_empty() {
+                                state.phase = Phase::AgentThinking;
+                                state.last_llm_activity_ms = now;
+                                pending_tap.push(turn_state_json(
+                                    state.turn_id,
+                                    state.phase,
+                                    None,
+                                    None,
+                                    now,
+                                ));
+                            }
+                            let active = state.phase.is_agent();
+                            if active {
+                                state.last_llm_activity_ms = now;
+                                if state.phase == Phase::AgentThinking && !cleaned.is_empty() {
+                                    state.phase = Phase::AgentSpeaking;
+                                    // Real new-turn token arrived; any
+                                    // cancelled-turn sentinel still in flight
+                                    // can be honoured normally now (the next
+                                    // text_end belongs to this turn).
+                                    state.expect_stale_text_end = false;
+                                    pending_tap.push(turn_state_json(
+                                        state.turn_id,
+                                        state.phase,
+                                        None,
                                         None,
                                         now,
                                     ));
                                 }
-                                fire_barge = true;
-                            }
-                            other => {
-                                tracing::debug!(
-                                    "[Coordinator] ignoring unknown aux port '{}'",
-                                    other
-                                );
-                            }
-                        }
-                    } else if value.get("is_speech_start").is_some()
-                        || value.get("is_speech_end").is_some()
-                    {
-                        // VAD event.
-                        let is_start = value
-                            .get("is_speech_start")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let is_end = value
-                            .get("is_speech_end")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
 
-                        if is_start {
-                            // Debounce only within an ongoing user
-                            // turn — i.e. VAD flutter during a single
-                            // onset should coalesce into one turn.
-                            // A speech_start arriving while the agent
-                            // is speaking is always treated as a
-                            // legit barge-in and must not be suppressed
-                            // by debounce.
-                            let in_user_turn = state.phase == Phase::UserSpeaking;
-                            let gap = now.saturating_sub(state.last_user_start_ms);
-                            let debounced = in_user_turn
-                                && state.last_user_start_ms != 0
-                                && gap < self.user_speech_debounce_ms;
-                            if !debounced {
-                                let old_turn = state.turn_id;
-                                let was_agent = state.phase.is_agent();
-                                state.turn_id += 1;
-                                state.phase = Phase::UserSpeaking;
-                                state.text_buffer.clear();
-                                state.first_chunk_emitted = false;
-                                state.last_llm_activity_ms = 0;
-                                state.last_user_start_ms = now;
-                                pending_tap.push(turn_state_json(
-                                    state.turn_id,
-                                    state.phase,
-                                    if was_agent { Some(old_turn) } else { None },
-                                    None,
-                                    now,
-                                ));
-                                // Only dispatch a server-side barge
-                                // when we're actually cutting an
-                                // active agent turn — firing on a
-                                // fresh user turn from Idle would
-                                // just be noise to the target nodes.
-                                if was_agent {
-                                    fire_barge = true;
-                                    // Expect a possible drained
-                                    // `<|text_end|>` from the cancelled
-                                    // turn's LLM stream.
-                                    state.expect_stale_text_end = true;
-                                }
-                            }
-                        } else if is_end && state.phase == Phase::UserSpeaking {
-                            state.phase = Phase::AgentThinking;
-                            state.last_llm_activity_ms = now;
-                            pending_tap.push(turn_state_json(
-                                state.turn_id,
-                                state.phase,
-                                None,
-                                None,
-                                now,
-                            ));
-                        }
-                        // Any other VAD event (has_speech with no
-                        // start/end transition) is an observability
-                        // frame — we don't forward it downstream.
-                    } else {
-                        // Non-VAD Json. We don't know what it is; the
-                        // safe default is to DROP it rather than
-                        // passing it through — downstream TTS nodes
-                        // like Kokoro stringify whatever they see and
-                        // would happily speak a JSON blob. If a future
-                        // upstream node sends a legitimate Json frame
-                        // that TTS needs, we can whitelist it here.
-                        tracing::debug!(
-                            "[Coordinator] dropping unrecognized Json frame: {}",
-                            value
-                        );
-                    }
-                }
-                RuntimeData::Text(raw) => {
-                    // Channel-aware LLM text handling.
-                    let (channel, content) = split_text_str(raw);
-                    let has_text_end = content.contains("<|text_end|>");
-                    let cleaned = content.replace("<|text_end|>", "");
+                                state.text_buffer.push_str(&cleaned);
 
-                    if channel != TEXT_CHANNEL_DEFAULT {
-                        // UI / display / any non-default channel goes
-                        // ONLY to the control-bus side channel as a
-                        // structured envelope. If we forwarded it
-                        // downstream, Kokoro would pass the tagged
-                        // text through verbatim (including the
-                        // `\0\u{2}ui` channel header), the browser's
-                        // audio.out text subscriber would render it as
-                        // a caption, and the UI would show garbage.
-                        // The browser subscribes to `coordinator.out`
-                        // for display_text instead.
-                        //
-                        // Heartbeat: any LLM text — including reasoning
-                        // tokens emitted on the `think` channel by
-                        // Qwen3/DeepSeek-style models — counts as
-                        // activity for the silence watchdog. Without
-                        // this, a model spending 30+ s inside a
-                        // `<think>` block (no `delta.content` yet) was
-                        // killed prematurely by the watchdog and
-                        // produced no spoken reply.
-                        if state.phase.is_agent() && !cleaned.is_empty() {
-                            state.last_llm_activity_ms = now;
-                        }
-                        if !cleaned.is_empty() {
-                            pending_tap.push(RuntimeData::Json(serde_json::json!({
-                                "kind": "display_text",
-                                "channel": channel,
-                                "text": cleaned,
-                                "turn_id": state.turn_id,
-                                "ts_ms": now,
-                            })));
-                        }
-                        // `<|text_end|>` carried on a non-default
-                        // channel is the LLM signalling end-of-UI-
-                        // stream. Swallow it — the coordinator
-                        // emits its own authoritative `<|text_end|>`
-                        // only when the tts-channel stream ends. We
-                        // also never forward an empty text frame.
-                    } else {
-                        // TTS channel: gated by phase. Transition into
-                        // AgentSpeaking on first meaningful text if we
-                        // were in AgentThinking.
-                        //
-                        // Wake-on-text exception (tool-relay path): if
-                        // we're sitting in IDLE and a fresh non-empty
-                        // TTS chunk arrives, the audio LLM has started
-                        // a second generation on the same logical turn
-                        // — typically the v4.1 `tool_result_speak`
-                        // relay fired by an instruct agent after the
-                        // ack's `<|text_end|>` already closed the
-                        // first generation. We re-arm into
-                        // AgentThinking (keeping `turn_id` the same)
-                        // so the relay's text flows through the normal
-                        // sentence-splitter + final `<|text_end|>` →
-                        // IDLE path, AND so a VAD speech_start during
-                        // the relay still triggers a real barge (the
-                        // barge branch only fires when leaving an
-                        // agent phase). The SPA's coordinator handler
-                        // defers `finalizeTurn` while a tool call is
-                        // in flight, so this AgentThinking-from-IDLE
-                        // transition doesn't open a phantom turn in
-                        // the UI — it continues the same one.
-                        //
-                        // Stale TTS text from a cancelled turn could
-                        // also trip this branch, but the
-                        // `expect_stale_text_end` flag (set on barge)
-                        // is already cleared on the AgentThinking →
-                        // AgentSpeaking transition below, so a barged
-                        // drain doesn't get mistaken for a relay.
-                        if state.phase == Phase::Idle && !cleaned.is_empty() {
-                            state.phase = Phase::AgentThinking;
-                            state.last_llm_activity_ms = now;
-                            pending_tap.push(turn_state_json(
-                                state.turn_id,
-                                state.phase,
-                                None,
-                                None,
-                                now,
-                            ));
-                        }
-                        let active = state.phase.is_agent();
-                        if active {
-                            state.last_llm_activity_ms = now;
-                            if state.phase == Phase::AgentThinking && !cleaned.is_empty() {
-                                state.phase = Phase::AgentSpeaking;
-                                // Real new-turn token arrived; any
-                                // cancelled-turn sentinel still in flight
-                                // can be honoured normally now (the next
-                                // text_end belongs to this turn).
-                                state.expect_stale_text_end = false;
-                                pending_tap.push(turn_state_json(
-                                    state.turn_id,
-                                    state.phase,
-                                    None,
-                                    None,
-                                    now,
-                                ));
-                            }
-
-                            state.text_buffer.push_str(&cleaned);
-
-                            // Speculative first-chunk emission: trade
-                            // a little prosody on the very first
-                            // utterance for ~300–600 ms lower TTFA.
-                            // Only fires once per turn and only if
-                            // `extract_sentences` wouldn't already
-                            // produce something on its own. Subsequent
-                            // emissions fall through to the normal
-                            // sentence boundary path below.
-                            if self.first_chunk_min_chars > 0
-                                && !state.first_chunk_emitted
-                                && state.phase == Phase::AgentSpeaking
-                            {
-                                if let Some((prefix, remainder)) = Self::try_split_first_chunk(
-                                    &state.text_buffer,
-                                    self.first_chunk_min_chars,
-                                ) {
-                                    pending.push(RuntimeData::Text(prefix));
-                                    state.text_buffer = remainder;
-                                    state.first_chunk_emitted = true;
-                                }
-                            }
-
-                            let (sentences, remainder) = extract_sentences(
-                                &state.text_buffer,
-                                &self.boundary_chars,
-                                self.min_sentence_length,
-                            );
-                            for s in sentences {
-                                pending.push(RuntimeData::Text(s));
-                            }
-                            state.text_buffer = remainder;
-
-                            if has_text_end {
-                                // Stale-text_end guard. A `<|text_end|>`
-                                // arriving in AgentThinking after a
-                                // barge from an agent phase is leftover
-                                // from the cancelled turn's draining
-                                // LLM stream. Honouring it would flip
-                                // the new turn straight to Idle and the
-                                // phase gate would silently drop every
-                                // real reply token. Consume the flag and
-                                // drop.
+                                // Speculative first-chunk emission: trade
+                                // a little prosody on the very first
+                                // utterance for ~300–600 ms lower TTFA.
+                                // Only fires once per turn and only if
+                                // `extract_sentences` wouldn't already
+                                // produce something on its own. Subsequent
+                                // emissions fall through to the normal
+                                // sentence boundary path below.
                                 //
-                                // Without that flag set, a text_end in
-                                // AgentThinking is the genuine end of a
-                                // tool-only or empty-response turn — flip
-                                // to Idle so the UI can finalise the
-                                // turn (otherwise it hangs until the
-                                // silence watchdog fires minutes later).
-                                let is_stale_drain = state.phase == Phase::AgentThinking
-                                    && state.expect_stale_text_end;
-                                if is_stale_drain {
-                                    tracing::debug!(
+                                // Buffer-aware mode releases text after the
+                                // dispatch below, on every frame, instead.
+                                if !self.paced() {
+                                    if self.first_chunk_min_chars > 0
+                                        && !state.first_chunk_emitted
+                                        && state.phase == Phase::AgentSpeaking
+                                    {
+                                        if let Some((prefix, remainder)) =
+                                            Self::try_split_first_chunk(
+                                                &state.text_buffer,
+                                                self.first_chunk_min_chars,
+                                            )
+                                        {
+                                            pending.push(RuntimeData::Text(prefix));
+                                            state.text_buffer = remainder;
+                                            state.first_chunk_emitted = true;
+                                        }
+                                    }
+
+                                    let (sentences, remainder) = extract_sentences(
+                                        &state.text_buffer,
+                                        &self.boundary_chars,
+                                        self.min_sentence_length,
+                                    );
+                                    for s in sentences {
+                                        pending.push(RuntimeData::Text(s));
+                                    }
+                                    state.text_buffer = remainder;
+                                }
+
+                                if has_text_end {
+                                    // Stale-text_end guard. A `<|text_end|>`
+                                    // arriving in AgentThinking after a
+                                    // barge from an agent phase is leftover
+                                    // from the cancelled turn's draining
+                                    // LLM stream. Honouring it would flip
+                                    // the new turn straight to Idle and the
+                                    // phase gate would silently drop every
+                                    // real reply token. Consume the flag and
+                                    // drop.
+                                    //
+                                    // Without that flag set, a text_end in
+                                    // AgentThinking is the genuine end of a
+                                    // tool-only or empty-response turn — flip
+                                    // to Idle so the UI can finalise the
+                                    // turn (otherwise it hangs until the
+                                    // silence watchdog fires minutes later).
+                                    let is_stale_drain = state.phase == Phase::AgentThinking
+                                        && state.expect_stale_text_end;
+                                    if is_stale_drain {
+                                        tracing::debug!(
                                         "[Coordinator] dropping stale <|text_end|> from cancelled turn in {:?}",
                                         state.phase
                                     );
-                                    state.expect_stale_text_end = false;
-                                } else if state.phase.is_agent() {
-                                    if self.yield_partial_on_end {
-                                        let trimmed = state.text_buffer.trim_start().to_string();
-                                        if !trimmed.is_empty() {
-                                            pending.push(RuntimeData::Text(trimmed));
+                                        state.expect_stale_text_end = false;
+                                    } else if state.phase.is_agent() {
+                                        if self.yield_partial_on_end {
+                                            let trimmed =
+                                                state.text_buffer.trim_start().to_string();
+                                            if !trimmed.is_empty() {
+                                                pending.push(RuntimeData::Text(trimmed));
+                                            }
+                                            state.text_buffer.clear();
                                         }
-                                        state.text_buffer.clear();
+                                        state.first_chunk_emitted = false;
+                                        state.expect_stale_text_end = false;
+                                        pending.push(RuntimeData::Text("<|text_end|>".to_string()));
+                                        state.phase = Phase::Idle;
+                                        state.last_llm_activity_ms = 0;
+                                        pending_tap.push(turn_state_json(
+                                            state.turn_id,
+                                            state.phase,
+                                            None,
+                                            None,
+                                            now,
+                                        ));
                                     }
-                                    state.first_chunk_emitted = false;
-                                    state.expect_stale_text_end = false;
-                                    pending.push(RuntimeData::Text("<|text_end|>".to_string()));
-                                    state.phase = Phase::Idle;
-                                    state.last_llm_activity_ms = 0;
-                                    pending_tap.push(turn_state_json(
-                                        state.turn_id,
-                                        state.phase,
-                                        None,
-                                        None,
-                                        now,
-                                    ));
                                 }
+                            } else {
+                                // Phase is Idle / User*, so we drop TTS
+                                // text. If a `<|text_end|>` arrives in
+                                // this state it's leftover from a
+                                // cancelled turn — drop it too so TTS
+                                // doesn't emit a spurious `<|audio_end|>`
+                                // for a turn that was already cancelled.
+                                tracing::debug!(
+                                    "[Coordinator] dropping tts text in phase {:?}: {} chars",
+                                    state.phase,
+                                    cleaned.len()
+                                );
                             }
-                        } else {
-                            // Phase is Idle / User*, so we drop TTS
-                            // text. If a `<|text_end|>` arrives in
-                            // this state it's leftover from a
-                            // cancelled turn — drop it too so TTS
-                            // doesn't emit a spurious `<|audio_end|>`
-                            // for a turn that was already cancelled.
-                            tracing::debug!(
-                                "[Coordinator] dropping tts text in phase {:?}: {} chars",
-                                state.phase,
-                                cleaned.len()
-                            );
                         }
                     }
+                    other => {
+                        // DROP everything that isn't Text or Json. In
+                        // particular, audio frames arrive here because
+                        // `vad` fans out BOTH its JSON event AND its
+                        // passthrough audio on every chunk, and the
+                        // `vad → coordinator` manifest edge delivers
+                        // both. Forwarding audio to the downstream TTS
+                        // node would wake it on every 512-sample frame
+                        // for no reason — constant IPC churn plus
+                        // choppy synthesis as the TTS model thrashes
+                        // between "processing" and "ready". Binary /
+                        // control frames similarly have no consumer on
+                        // this text path.
+                        tracing::debug!(
+                            "[Coordinator] dropping non-text frame: {:?}",
+                            other.data_type()
+                        );
+                    }
                 }
-                other => {
-                    // DROP everything that isn't Text or Json. In
-                    // particular, audio frames arrive here because
-                    // `vad` fans out BOTH its JSON event AND its
-                    // passthrough audio on every chunk, and the
-                    // `vad → coordinator` manifest edge delivers
-                    // both. Forwarding audio to the downstream TTS
-                    // node would wake it on every 512-sample frame
-                    // for no reason — constant IPC churn plus
-                    // choppy synthesis as the TTS model thrashes
-                    // between "processing" and "ready". Binary /
-                    // control frames similarly have no consumer on
-                    // this text path.
-                    tracing::debug!(
-                        "[Coordinator] dropping non-text frame: {:?}",
-                        other.data_type()
-                    );
+            } // an input
+
+            // ── Playout pacing ───────────────────────────────────────
+            // Evaluated on every input and on the node's 20 ms timer: held
+            // text goes out when the turn's queued speech runs low, whether
+            // or not the LLM is producing.
+            if let Some(rule) = &self.playout {
+                let local = state.local_ledger.clone();
+                let ledger: &SpeechLedger = control.map(|c| c.speech_ledger()).unwrap_or(&local);
+                if !state.ledger_configured {
+                    ledger.set_defaults(rule.defaults);
+                    state.ledger_configured = true;
                 }
+                let turn_key = self.turn_key(state.turn_id);
+                if state.phase == Phase::AgentSpeaking && !state.text_buffer.trim().is_empty() {
+                    let view = ledger.view(&turn_key, instant);
+                    let ahead = view.queued_ms + view.in_flight_ms;
+                    if let Some(release) = release_playout(
+                        &state.text_buffer,
+                        &self.boundary_chars,
+                        self.min_sentence_length,
+                        ahead,
+                        instant,
+                        &mut state.cut_since,
+                        rule,
+                        |chars| ledger.predict(chars).lead_ms(),
+                    ) {
+                        let predicted = ledger.predict(speakable_chars(&release.chunk));
+                        tracing::info!(
+                            target: "speech_pacing",
+                            turn = %turn_key,
+                            queued_ms = view.queued_ms.round(),
+                            in_flight_ms = view.in_flight_ms.round(),
+                            need_ms = release.need_ms.round(),
+                            synthesis_ms = predicted.synthesis_ms.round(),
+                            output_ms = predicted.output_ms.round(),
+                            audio_ms = predicted.audio_ms.round(),
+                            reported = view.reported,
+                            cut = release.cut,
+                            "[Coordinator] to TTS: {:?}",
+                            release.chunk
+                        );
+                        pending.push(RuntimeData::Text(release.chunk));
+                        state.text_buffer = release.rest;
+                    }
+                }
+                // Every chunk carries its turn and index, and the ledger
+                // records when it was sent.
+                if state.chunk_turn != state.turn_id {
+                    state.chunk_turn = state.turn_id;
+                    state.chunk_seq = 0;
+                }
+                for frame in pending {
+                    let tag = match &frame {
+                        RuntimeData::Text(text) if text == TEXT_END => {
+                            Some(TurnTag::new(&turn_key, state.chunk_seq.saturating_sub(1)))
+                        }
+                        RuntimeData::Text(text) => {
+                            let tag = TurnTag::new(&turn_key, state.chunk_seq);
+                            state.chunk_seq += 1;
+                            ledger.chunk_sent(&tag, speakable_chars(text), instant);
+                            Some(tag)
+                        }
+                        _ => None,
+                    };
+                    out.push((frame, tag));
+                }
+            } else {
+                out.extend(pending.into_iter().map(|frame| (frame, None)));
             }
+            speech_origin = state.speech_origin.clone();
         } // lock released
 
         if fire_barge {
@@ -816,11 +1170,181 @@ impl SyncStreamingNode for ConversationCoordinatorNode {
             }
         }
 
-        let count = pending.len();
-        for out in pending {
-            callback(out)?;
+        Step {
+            out,
+            origin: speech_origin,
+        }
+    }
+}
+
+impl SyncStreamingNode for ConversationCoordinatorNode {
+    fn node_type(&self) -> &str {
+        "ConversationCoordinatorNode"
+    }
+
+    fn process(&self, _data: RuntimeData) -> Result<RuntimeData, Error> {
+        Err(Error::Execution(
+            "ConversationCoordinatorNode requires streaming mode — \
+             callers must use process_streaming()"
+                .into(),
+        ))
+    }
+
+    fn process_streaming(
+        &self,
+        data: RuntimeData,
+        session_id: Option<&str>,
+        callback: &mut dyn FnMut(RuntimeData) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let step = self.step(session_id.unwrap_or("default"), Some(&data), None, None);
+        let count = step.out.len();
+        for (frame, _) in step.out {
+            callback(frame)?;
         }
         Ok(count)
+    }
+}
+
+/// How often a playout-paced coordinator looks at its held text.
+const PLAYOUT_TICK: Duration = Duration::from_millis(20);
+
+/// The coordinator under playout pacing (openspec: add-speech-playout-pacing,
+/// D4). It emits through its emitter, so each text chunk carries its turn
+/// and chunk index next to the origin of the reply's text, and it looks at
+/// its held text on its own timer instead of waiting for an input.
+pub struct PlayoutCoordinatorNode {
+    inner: Arc<ConversationCoordinatorNode>,
+    /// Held across a step and the emission of its frames: chunks leave in
+    /// the order they were cut, whether an input or the timer cut them.
+    emitting: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl PlayoutCoordinatorNode {
+    pub fn new(inner: ConversationCoordinatorNode) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            emitting: Default::default(),
+        }
+    }
+}
+
+impl ConversationCoordinatorNode {
+    /// Whether the session's reply has text waiting for the output.
+    fn holds_text(&self, session_key: &str) -> bool {
+        self.states.lock().get(session_key).is_some_and(|state| {
+            state.phase == Phase::AgentSpeaking && !state.text_buffer.trim().is_empty()
+        })
+    }
+}
+
+/// The origin a frame is emitted with: the reply's, with the chunk's turn
+/// tag. A reply that came from nobody speaks as the agent.
+fn chunk_origin(origin: Option<&Arc<Origin>>, tag: Option<&TurnTag>) -> Option<Arc<Origin>> {
+    use crate::transport::data::participant;
+    let Some(tag) = tag else {
+        return origin.cloned();
+    };
+    let mut fields = origin
+        .map(|origin| origin.fields().clone())
+        .unwrap_or_default();
+    if !fields.contains_key(participant::ID) {
+        fields.insert(
+            participant::ID.to_string(),
+            participant::role::AGENT.to_string(),
+        );
+        fields.insert(
+            participant::ROLE.to_string(),
+            participant::role::AGENT.to_string(),
+        );
+    }
+    tag.write_to(&mut fields);
+    Origin::from_metadata(&fields).map(Arc::new)
+}
+
+/// Emit a step's frames in order. Returns how many left.
+async fn emit_step(emitter: &Emitter, step: Step) -> usize {
+    let mut emitted = 0;
+    for (frame, tag) in step.out {
+        let origin = match chunk_origin(step.origin.as_ref(), tag.as_ref()) {
+            Some(origin) => crate::nodes::EmitOrigin::Origin(origin),
+            None => crate::nodes::EmitOrigin::Default,
+        };
+        match emitter.emit_as(frame, origin).await {
+            Ok(()) => emitted += 1,
+            Err(error) => tracing::debug!(%error, "[Coordinator] output not emitted"),
+        }
+    }
+    emitted
+}
+
+#[async_trait::async_trait]
+impl AsyncStreamingNode for PlayoutCoordinatorNode {
+    fn node_type(&self) -> &str {
+        "ConversationCoordinatorNode"
+    }
+
+    async fn process(&self, _data: RuntimeData) -> Result<RuntimeData, Error> {
+        Err(Error::Execution(
+            "ConversationCoordinatorNode runs in a streaming session: it answers through its \
+             emitter"
+                .into(),
+        ))
+    }
+
+    /// Start the timer that releases held text as the output needs it.
+    async fn initialize(&self, ctx: &dyn InitializeContextRead) -> Result<(), Error> {
+        let emitter = Emitter::of(ctx);
+        let session = ctx.session_id().to_string();
+        let control = ctx
+            .as_any()
+            .downcast_ref::<InitializeContext>()
+            .and_then(|ctx| ctx.control.clone())
+            .or_else(|| global_bus().and_then(|bus| bus.get(&session)));
+        let inner = Arc::clone(&self.inner);
+        let emitting = Arc::clone(&self.emitting);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(PLAYOUT_TICK);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = emitter.closed() => break,
+                    _ = ticks.tick() => {}
+                }
+                if !inner.holds_text(&session) {
+                    continue;
+                }
+                let _emitting = emitting.lock().await;
+                let step = inner.step(&session, None, None, control.as_deref());
+                if !step.out.is_empty() {
+                    emit_step(&emitter, step).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn process_streaming_with_ctx<F>(
+        &self,
+        data: RuntimeData,
+        ctx: &dyn NodeRuntimeContextRead,
+        _callback: F,
+    ) -> Result<usize, Error>
+    where
+        F: FnMut(RuntimeData) -> Result<(), Error> + Send,
+    {
+        let control = ctx
+            .as_any()
+            .downcast_ref::<crate::nodes::NodeRuntimeContext>()
+            .map(|ctx| Arc::clone(&ctx.control));
+        let emitter = Emitter::for_call(ctx);
+        let _emitting = self.emitting.lock().await;
+        let step = self.inner.step(
+            ctx.session_id(),
+            Some(&data),
+            ctx.origin(),
+            control.as_deref(),
+        );
+        Ok(emit_step(&emitter, step).await)
     }
 }
 
@@ -837,6 +1361,11 @@ impl StreamingNodeFactory for ConversationCoordinatorNodeFactory {
         let config: ConversationCoordinatorConfig =
             serde_json::from_value(params.clone()).unwrap_or_default();
         let node = ConversationCoordinatorNode::with_config(node_id, config);
+        if node.paced() {
+            return Ok(Box::new(AsyncNodeWrapper(Arc::new(
+                PlayoutCoordinatorNode::new(node),
+            ))));
+        }
         Ok(Box::new(SyncNodeWrapper(node)))
     }
 
@@ -1388,5 +1917,341 @@ mod tests {
         assert!(phases.contains(&"USER_SPEAKING"));
         assert!(phases.contains(&"AGENT_SPEAKING"));
         assert!(phases.contains(&"IDLE"));
+    }
+
+    // ── Playout pacing ───────────────────────────────────────────────
+
+    const HARD: &[char] = &['.', '!', '?', '\n'];
+
+    fn rule(cut_grace_ms: u64) -> PlayoutRule {
+        PlayoutRule {
+            margin_ms: 150.0,
+            cut_grace: Duration::from_millis(cut_grace_ms),
+            min_cut_chars: 25,
+            defaults: LatencyDefaults::default(),
+        }
+    }
+
+    /// A chunk takes 400 ms to reach the network whatever its length: the
+    /// send condition is `ahead < 550`.
+    fn release(
+        buf: &str,
+        ahead_ms: f64,
+        now: Instant,
+        cut_since: &mut Option<Instant>,
+        grace_ms: u64,
+    ) -> Option<Release> {
+        release_playout(
+            buf,
+            HARD,
+            2,
+            ahead_ms,
+            now,
+            cut_since,
+            &rule(grace_ms),
+            |_| 400.0,
+        )
+    }
+
+    fn released(buf: &str, ahead_ms: f64) -> Option<(String, String)> {
+        let mut since = None;
+        release(buf, ahead_ms, Instant::now(), &mut since, 0).map(|r| (r.chunk, r.rest))
+    }
+
+    #[test]
+    fn playout_holds_sentences_while_speech_is_queued() {
+        assert_eq!(released("One sentence. Two sentences. Thr", 2000.0), None);
+    }
+
+    #[test]
+    fn playout_sends_every_complete_sentence_as_one_chunk() {
+        let (chunk, rest) = released("One sentence. Two sentences! Thr", 300.0).unwrap();
+        assert_eq!(chunk, "One sentence. Two sentences!");
+        assert_eq!(rest, " Thr");
+    }
+
+    #[test]
+    fn playout_sends_a_longer_chunk_earlier() {
+        // Synthesis grows with length: 10 ms per spoken character.
+        let lead = |chars: usize| 10.0 * chars as f64;
+        let mut since = None;
+        let short = release_playout(
+            "Hi there.",
+            HARD,
+            2,
+            590.0,
+            Instant::now(),
+            &mut since,
+            &rule(0),
+            lead,
+        );
+        assert_eq!(short, None, "8 chars: needs less than 230 ms queued");
+        let long = release_playout(
+            "It has been a really quiet day here, but I am doing well.",
+            HARD,
+            2,
+            590.0,
+            Instant::now(),
+            &mut since,
+            &rule(0),
+            lead,
+        );
+        assert!(long.is_some(), "45 chars: needs less than 600 ms queued");
+    }
+
+    #[test]
+    fn playout_cuts_a_sentence_only_when_the_output_needs_text_after_the_grace() {
+        let buf = "Well, I have been thinking about it, and honestly";
+        let t0 = Instant::now();
+        let mut since = None;
+        // Plenty queued: no cut, and no grace window open.
+        assert_eq!(release(buf, 1000.0, t0, &mut since, 250), None);
+        assert_eq!(since, None);
+        // The output needs text: the sentence gets 250 ms to end.
+        assert_eq!(release(buf, 100.0, t0, &mut since, 250), None);
+        let ms = Duration::from_millis;
+        assert_eq!(release(buf, 100.0, t0 + ms(100), &mut since, 250), None);
+        let cut = release(buf, 100.0, t0 + ms(250), &mut since, 250).unwrap();
+        assert_eq!(cut.chunk, "Well, I have been thinking about it,");
+        assert_eq!(cut.rest, " and honestly");
+        assert!(cut.cut);
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn playout_opens_the_cut_window_early_so_the_cut_is_on_time() {
+        let buf = "Well, I have been thinking about it, and honestly";
+        let t0 = Instant::now();
+        let mut since = None;
+        // 700 ms queued: within the grace (550 + 250) but not yet needed.
+        assert_eq!(release(buf, 700.0, t0, &mut since, 250), None);
+        assert_eq!(since, Some(t0));
+        // 250 ms later the queue has fallen below the need: cut at once.
+        let later = t0 + Duration::from_millis(250);
+        assert!(release(buf, 450.0, later, &mut since, 250).is_some());
+    }
+
+    #[test]
+    fn playout_never_holds_a_finished_sentence_for_the_grace() {
+        let mut since = None;
+        let sent = release(
+            "Hi, good to see you. What",
+            0.0,
+            Instant::now(),
+            &mut since,
+            250,
+        );
+        assert_eq!(sent.unwrap().chunk, "Hi, good to see you.");
+    }
+
+    #[test]
+    fn playout_cut_skips_tags_numbers_and_short_prefixes() {
+        // The ':' inside the emotion tag, "1,000" and the comma before
+        // the minimum length are not clause boundaries.
+        assert_eq!(
+            released("[EMOTION:😊]Hi, we expected about 1,000 people", 0.0),
+            None
+        );
+        // A trailing comma may still be "1," of "1,000": wait for what follows.
+        assert_eq!(released("We counted something like 1,", 0.0), None);
+    }
+
+    #[test]
+    fn playout_cuts_a_long_unpunctuated_clause_at_a_word() {
+        let buf =
+            "so the thing that I keep coming back to whenever I think about real time pipelines is";
+        let (chunk, rest) = released(buf, 0.0).unwrap();
+        assert_eq!(
+            chunk,
+            "so the thing that I keep coming back to whenever I think about real time pipelines"
+        );
+        assert_eq!(rest, " is");
+    }
+
+    #[test]
+    fn speakable_chars_excludes_tags_and_spaces() {
+        assert_eq!(speakable_chars("[EMOTION:😊]Hi there."), 8);
+    }
+
+    fn playout_config(cut_grace_ms: u64) -> ConversationCoordinatorConfig {
+        ConversationCoordinatorConfig {
+            split_pattern: Some("[.!?\\n]+".into()),
+            pacing: PacingMode::Playout,
+            cut_grace_ms,
+            barge_in_targets: vec![],
+            ..Default::default()
+        }
+    }
+
+    fn control_of(session_id: &str) -> Arc<SessionControl> {
+        global_bus().unwrap().get(session_id).unwrap()
+    }
+
+    #[test]
+    fn playout_node_does_not_cut_a_sentence_the_llm_finishes_in_time() {
+        let (node, session_id, _rx) = test_rig_with(playout_config(10_000));
+        let out = drive_with(
+            &node,
+            &session_id,
+            vec![
+                vad_start(),
+                vad_end(),
+                llm("[EMOTION:😊]It has been a really quiet day here, but"),
+                llm(" I am doing well. How about"),
+                // The first chunk is in flight: hold, even across sentence ends.
+                llm(" you? Anything new?"),
+                llm("<|text_end|>"),
+            ],
+        );
+        assert_eq!(
+            find_texts(&out),
+            vec![
+                "[EMOTION:😊]It has been a really quiet day here, but I am doing well.",
+                "How about you? Anything new?",
+                "<|text_end|>",
+            ]
+        );
+    }
+
+    #[test]
+    fn playout_node_cuts_once_for_a_slow_llm_then_batches_the_rest() {
+        let (node, session_id, _rx) = test_rig_with(playout_config(0));
+        let out = drive_with(
+            &node,
+            &session_id,
+            vec![
+                vad_start(),
+                vad_end(),
+                // Nothing queued, but no clause boundary past 25 chars yet.
+                llm("[EMOTION:😊]Hello there, it is really good to see you again today"),
+                // The output needs text and the grace is over: cut.
+                llm(", and I hope"),
+                // That chunk is in flight: hold, even across sentence ends.
+                llm(" things are going well. [EMOTION:🤔]What are you working on? Tell"),
+                llm(" me"),
+                llm("<|text_end|>"),
+            ],
+        );
+        assert_eq!(
+            find_texts(&out),
+            vec![
+                "[EMOTION:😊]Hello there, it is really good to see you again today,",
+                "and I hope things are going well. [EMOTION:🤔]What are you working on? Tell me",
+                "<|text_end|>",
+            ]
+        );
+    }
+
+    #[test]
+    fn playout_node_starts_with_a_whole_sentence_when_one_is_ready() {
+        let (node, session_id, _rx) = test_rig_with(playout_config(250));
+        let out = drive_with(
+            &node,
+            &session_id,
+            vec![vad_start(), vad_end(), llm("Hi, good to see you. What")],
+        );
+        assert_eq!(find_texts(&out), vec!["Hi, good to see you."]);
+    }
+
+    #[test]
+    fn playout_chunks_carry_their_turn_and_index_and_enter_the_ledger() {
+        let (node, session_id, _rx) = test_rig_with(playout_config(250));
+        let ctrl = control_of(&session_id);
+        let alice = Arc::new(
+            Origin::from_metadata(&HashMap::from([(
+                crate::transport::data::participant::ID.to_string(),
+                "alice".to_string(),
+            )]))
+            .unwrap(),
+        );
+        for input in [vad_start(), vad_end()] {
+            node.step(&session_id, Some(&input), None, Some(&ctrl));
+        }
+        let step = node.step(
+            &session_id,
+            Some(&llm("Hi there. How")),
+            Some(alice.clone()),
+            Some(&ctrl),
+        );
+        let turn = "coordinator:1";
+        assert_eq!(step.out.len(), 1);
+        assert_eq!(step.out[0].1, Some(TurnTag::new(turn, 0)));
+        let view = ctrl.speech_ledger().view(turn, Instant::now());
+        assert_eq!(view.in_flight, 1);
+        // The chunk keeps the reply's participant, with its tag added.
+        let origin = chunk_origin(step.origin.as_ref(), step.out[0].1.as_ref()).unwrap();
+        assert_eq!(origin.id(), "alice");
+        assert_eq!(
+            TurnTag::from_metadata(origin.fields()),
+            Some(TurnTag::new(turn, 0))
+        );
+        // The end of the turn: the rest is chunk 1, the sentinel names it.
+        let step = node.step(
+            &session_id,
+            Some(&llm(" are you?<|text_end|>")),
+            None,
+            Some(&ctrl),
+        );
+        let tags: Vec<_> = step
+            .out
+            .iter()
+            .map(|(_, tag)| tag.clone().unwrap())
+            .collect();
+        assert_eq!(tags, vec![TurnTag::new(turn, 1), TurnTag::new(turn, 1)]);
+    }
+
+    #[test]
+    fn playout_node_sends_held_text_when_the_measured_queue_runs_low() {
+        let (node, session_id, _rx) = test_rig_with(playout_config(250));
+        let ctrl = control_of(&session_id);
+        let ledger = ctrl.speech_ledger();
+        for input in [vad_start(), vad_end()] {
+            node.step(&session_id, Some(&input), None, Some(&ctrl));
+        }
+        let turn = "coordinator:1";
+        let first = node.step(&session_id, Some(&llm("Hi there. ")), None, Some(&ctrl));
+        assert_eq!(first.out.len(), 1);
+        // Its audio: 3 s produced, nothing released yet.
+        let t0 = Instant::now();
+        ledger.audio_produced("tts", &TurnTag::new(turn, 0), Duration::from_secs(3), t0);
+        let held = node.step(
+            &session_id,
+            Some(&llm("It is good to see you. What")),
+            None,
+            Some(&ctrl),
+        );
+        assert!(held.out.is_empty(), "3 s queued: hold");
+        assert!(node.holds_text(&session_id));
+        // The transport has played all but 100 ms of it: the timer sends.
+        ledger.released(
+            &crate::transport::turn_audio::AudioReleased {
+                member: "alice".into(),
+                turn_id: turn.into(),
+                released_ms: 2900,
+                chunks_released: 0,
+                chunk: 0,
+                flushed: false,
+                drained: true,
+                stream_id: None,
+                queued_ms: None,
+            },
+            Instant::now(),
+        );
+        let tick = node.step(&session_id, None, None, Some(&ctrl));
+        let texts: Vec<_> = tick.out.iter().map(|(frame, _)| frame.clone()).collect();
+        assert_eq!(find_texts(&texts), vec!["It is good to see you."]);
+        assert_eq!(tick.out[0].1, Some(TurnTag::new(turn, 1)));
+    }
+
+    #[test]
+    fn playout_pacing_is_off_by_default() {
+        let node = ConversationCoordinatorNode::with_config(
+            "coordinator".into(),
+            ConversationCoordinatorConfig::default(),
+        );
+        assert!(!node.paced());
+        let config: ConversationCoordinatorConfig =
+            serde_json::from_value(serde_json::json!({"pacing": "playout"})).unwrap();
+        assert_eq!(config.pacing, PacingMode::Playout);
     }
 }

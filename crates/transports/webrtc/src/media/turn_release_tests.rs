@@ -100,9 +100,31 @@ async fn interrupted_turn_reports_a_strict_prefix_and_no_queued_frames() {
     assert_eq!(u64::from(track.timestamp().await) / 48, after.released_ms);
     let last = reports.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.released_ms, after.released_ms);
-    // Reports while sending were at most one per 100 ms (plus the flush).
+    // Reports while sending were at most one per 100 ms, plus one per
+    // chunk start and the flush.
     let count = reports.lock().unwrap().len() as u64;
-    assert!(count <= after.released_ms / 100 + 3, "{count} reports");
+    assert!(count <= after.released_ms / 100 + 5, "{count} reports");
+    track.shutdown().await.unwrap();
+}
+
+/// When each chunk starts leaving is reported at its first frame, with the
+/// turn's audio still waiting in the sender (openspec:
+/// add-speech-playout-pacing, D5).
+#[tokio::test]
+async fn each_chunk_start_is_reported_at_once_with_the_audio_still_queued() {
+    let (track, reports) = reporting_track("alice").await;
+    speak(&track, "t1", 0, 60).await;
+    speak(&track, "t1", 1, 300).await;
+    let first = wait_for(&reports, |r| r.chunk == 0).await;
+    assert_eq!(first.released_ms, 20);
+    assert!(first.queued_ms.is_some(), "{first:?}");
+    // Chunk 1's first frame is the fourth: reported then, not at the next
+    // 100 ms report (the sixth frame).
+    let second = wait_for(&reports, |r| r.chunk == 1).await;
+    assert_eq!(second.released_ms, 80);
+    assert_eq!(second.chunks_released, 1);
+    let queued = second.queued_ms.expect("the sender measures its queue");
+    assert!((200..=280).contains(&queued), "{second:?}");
     track.shutdown().await.unwrap();
 }
 

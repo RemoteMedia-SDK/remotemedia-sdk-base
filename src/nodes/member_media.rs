@@ -521,6 +521,7 @@ mod tests {
             flushed: false,
             drained: false,
             stream_id: None,
+            queued_ms: None,
         })
     }
 

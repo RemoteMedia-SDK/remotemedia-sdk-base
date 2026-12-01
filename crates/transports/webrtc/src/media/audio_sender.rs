@@ -133,9 +133,16 @@ impl ReleaseReporter {
         })
     }
 
-    fn publish(&self, reports: &mut Vec<ReleaseReport>) {
+    /// Hand the reports to the sink, each with the turn's audio still
+    /// waiting in the sender (`queued`).
+    fn publish(&self, reports: &mut Vec<ReleaseReport>, queued: impl Fn(&str) -> Duration) {
         for report in reports.drain(..) {
-            (self.sink)(report.for_member(&self.member, Some(&self.stream_id)));
+            let waiting = queued(&report.turn_id);
+            (self.sink)(report.for_member_queued(
+                &self.member,
+                Some(&self.stream_id),
+                Some(waiting),
+            ));
         }
     }
 }
@@ -332,6 +339,22 @@ impl AudioRingBuffer {
             .filter(|frame| !frame.mark)
             .filter(|frame| frame.tag.as_ref().map(|tag| &*tag.turn_id) == turn_id)
             .count()
+    }
+
+    /// Audio of `turn_id` waiting in the buffer.
+    fn queued_duration_of(&self, turn_id: &str) -> Duration {
+        self.buffer
+            .lock()
+            .iter()
+            .filter(|frame| !frame.mark)
+            .filter(|frame| {
+                frame
+                    .tag
+                    .as_ref()
+                    .is_some_and(|tag| &*tag.turn_id == turn_id)
+            })
+            .map(|frame| frame.duration)
+            .sum()
     }
 
     fn take_flushes(&self) -> Vec<Option<Arc<str>>> {
@@ -555,7 +578,7 @@ impl AudioSender {
                 return;
             }
             match release_reporter.read().clone() {
-                Some(reporter) => reporter.publish(reports),
+                Some(reporter) => reporter.publish(reports, |turn| buffer.queued_duration_of(turn)),
                 None => reports.clear(),
             }
         };

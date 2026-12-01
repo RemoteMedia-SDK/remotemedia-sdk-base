@@ -114,6 +114,11 @@ pub struct AudioReleased {
     /// The outbound stream, on a transport with several per member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<String>,
+    /// The turn's audio still waiting in the sender when the report was
+    /// made, in milliseconds (openspec: add-speech-playout-pacing, D5).
+    /// Absent from senders that do not measure it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_ms: Option<u64>,
 }
 
 /// An event on the session bus topic [`MEDIA_PORT`]: a JSON object tagged
@@ -234,7 +239,19 @@ pub struct ReleaseReport {
 }
 
 impl ReleaseReport {
+    /// The report for `member`. Without a sender's queue measurement,
+    /// `queued_ms` is absent: see [`Self::for_member_queued`].
     pub fn for_member(&self, member: &str, stream_id: Option<&str>) -> AudioReleased {
+        self.for_member_queued(member, stream_id, None)
+    }
+
+    /// [`Self::for_member`] with the turn's audio still in the sender.
+    pub fn for_member_queued(
+        &self,
+        member: &str,
+        stream_id: Option<&str>,
+        queued: Option<Duration>,
+    ) -> AudioReleased {
         AudioReleased {
             member: member.to_string(),
             turn_id: self.turn_id.to_string(),
@@ -244,6 +261,7 @@ impl ReleaseReport {
             flushed: self.flushed,
             drained: self.drained,
             stream_id: stream_id.map(str::to_string),
+            queued_ms: queued.map(|queued| queued.as_millis() as u64),
         }
     }
 }
@@ -375,18 +393,23 @@ impl ReleaseTracker {
         };
         let interval = self.interval;
         let progress = self.select(&tag.turn_id, now, out);
+        let mut new_chunk = false;
         if !progress.started || tag.chunk > progress.chunk {
             // Audio of chunk k is leaving: every chunk before it has left.
             progress.chunks_released = progress.chunks_released.max(tag.chunk);
             progress.chunk = progress.chunk.max(tag.chunk);
             progress.started = true;
+            new_chunk = true;
         }
         progress.released += duration;
         progress.dirty = true;
         progress.drained_reported = false;
-        if progress
-            .last_report
-            .is_none_or(|last| now.duration_since(last) >= interval)
+        // A chunk's first frame is reported at once: when each chunk starts
+        // leaving is a measurement (openspec: add-speech-playout-pacing).
+        if new_chunk
+            || progress
+                .last_report
+                .is_none_or(|last| now.duration_since(last) >= interval)
         {
             Self::emit(progress, now, false, false, out);
         }
@@ -815,6 +838,7 @@ mod tests {
             flushed: true,
             drained: false,
             stream_id: None,
+            queued_ms: None,
         });
         assert_eq!(
             serde_json::to_value(&released).unwrap(),

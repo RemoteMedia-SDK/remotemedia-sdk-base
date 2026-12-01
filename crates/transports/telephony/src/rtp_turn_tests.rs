@@ -119,3 +119,25 @@ fn an_end_mark_completes_the_chunk_and_untagged_audio_is_unchanged() {
         .iter()
         .all(|report| report.turn_id == "t"));
 }
+
+/// A chunk's first packet is reported at once, with the turn's audio still
+/// queued (openspec: add-speech-playout-pacing, D5).
+#[test]
+fn each_chunk_start_is_reported_with_the_audio_still_queued() {
+    let mut call = outbound();
+    speak(&mut call, "t1", 0, 400);
+    speak(&mut call, "t1", 1, 400);
+    assert_eq!(take_packets(&mut call, 5), 5);
+    let reports = call.take_release_reports("leg");
+    assert_eq!(reports.last().unwrap().queued_ms, Some(700));
+    // The 21st packet is chunk 1's first.
+    assert_eq!(take_packets(&mut call, 16), 16);
+    let reports = call.take_release_reports("leg");
+    let start = reports
+        .iter()
+        .find(|r| r.chunk == 1)
+        .expect("chunk 1 reported");
+    assert_eq!(start.released_ms, 420);
+    assert_eq!(start.chunks_released, 1);
+    assert_eq!(start.queued_ms, Some(380));
+}

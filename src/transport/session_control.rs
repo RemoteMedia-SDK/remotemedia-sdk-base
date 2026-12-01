@@ -733,6 +733,9 @@ pub struct SessionControl {
     /// Member readiness, targeted-flush hooks and speech waiting for
     /// `media_ready` (openspec: add-ai-sdk-voice-library).
     media: super::turn_audio::MediaState,
+    /// Text sent to speech synthesis, its audio and its release
+    /// (openspec: add-speech-playout-pacing).
+    speech_ledger: super::speech_ledger::SpeechLedger,
     /// Capability transient channel, addressed by `<medium>:<stream_id>`
     /// (e.g. `"video:default"`, `"audio:default"`).
     ///
@@ -917,6 +920,7 @@ impl SessionControl {
             node_states: DashMap::new(),
             flush_audio_tx: RwLock::new(None),
             media: Default::default(),
+            speech_ledger: Default::default(),
             capabilities: DashMap::new(),
             media_clocks: DashMap::new(),
             system_retained: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
@@ -1217,8 +1221,16 @@ impl SessionControl {
         self.publish_tap(super::turn_audio::MEMBERS_PORT, None, event.to_runtime());
     }
 
+    /// The session's record of speech sent, produced and released
+    /// (openspec: add-speech-playout-pacing).
+    pub fn speech_ledger(&self) -> &super::speech_ledger::SpeechLedger {
+        &self.speech_ledger
+    }
+
     /// Publish an `audio_released` report from a transport's audio sender.
     pub fn publish_audio_released(&self, report: AudioReleased) {
+        self.speech_ledger
+            .released(&report, std::time::Instant::now());
         self.publish_tap(
             MEDIA_PORT,
             None,
