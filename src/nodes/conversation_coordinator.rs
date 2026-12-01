@@ -1090,6 +1090,9 @@ impl ConversationCoordinatorNode {
                     state.ledger_configured = true;
                 }
                 let turn_key = self.turn_key(state.turn_id);
+                // The chunk the send rule released (logged with its numbers);
+                // every other text chunk is what the end of the reply flushed.
+                let mut paced_at = None;
                 if state.phase == Phase::AgentSpeaking && !state.text_buffer.trim().is_empty() {
                     let view = ledger.view(&turn_key, instant);
                     let ahead = view.queued_ms + view.in_flight_ms;
@@ -1118,6 +1121,7 @@ impl ConversationCoordinatorNode {
                             "[Coordinator] to TTS: {:?}",
                             release.chunk
                         );
+                        paced_at = Some(pending.len());
                         pending.push(RuntimeData::Text(release.chunk));
                         state.text_buffer = release.rest;
                     }
@@ -1128,12 +1132,25 @@ impl ConversationCoordinatorNode {
                     state.chunk_turn = state.turn_id;
                     state.chunk_seq = 0;
                 }
-                for frame in pending {
+                for (at, frame) in pending.into_iter().enumerate() {
                     let tag = match &frame {
                         RuntimeData::Text(text) if text == TEXT_END => {
                             Some(TurnTag::new(&turn_key, state.chunk_seq.saturating_sub(1)))
                         }
                         RuntimeData::Text(text) => {
+                            if paced_at != Some(at) {
+                                let view = ledger.view(&turn_key, instant);
+                                tracing::info!(
+                                    target: "speech_pacing",
+                                    turn = %turn_key,
+                                    chunk = state.chunk_seq,
+                                    queued_ms = view.queued_ms.round(),
+                                    in_flight_ms = view.in_flight_ms.round(),
+                                    reported = view.reported,
+                                    "[Coordinator] to TTS at the end of the reply: {:?}",
+                                    text
+                                );
+                            }
                             let tag = TurnTag::new(&turn_key, state.chunk_seq);
                             state.chunk_seq += 1;
                             ledger.chunk_sent(&tag, speakable_chars(text), instant);
