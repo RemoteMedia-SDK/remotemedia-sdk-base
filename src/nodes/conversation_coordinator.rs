@@ -653,6 +653,22 @@ impl ConversationCoordinatorNode {
                 .entry(session_key.clone())
                 .or_insert_with(CoordinatorState::default);
 
+            // Playout pacing: a reply is still being heard while its audio
+            // is queued, also after its text has ended (phase Idle). The
+            // user's speech then cuts it, as it does while the LLM is
+            // still producing.
+            let playing = self.paced() && state.phase == Phase::Idle && {
+                let ledger = control
+                    .map(|c| c.speech_ledger())
+                    .unwrap_or(&*state.local_ledger);
+                ledger
+                    .view(&self.turn_key(state.turn_id), instant)
+                    .queued_ms
+                    >= PLAYING_MS
+            };
+            // The LLM stream of the reply may still drain a `<|text_end|>`.
+            let llm_live = state.phase.is_agent();
+
             // Refresh the activity counter BEFORE the watchdog check
             // when the incoming frame is itself LLM activity. Without
             // this, a model with a long first-token latency (Qwen3
@@ -737,7 +753,7 @@ impl ConversationCoordinatorNode {
                                     // publishes downstream so any in-
                                     // flight residual output gets halted.
                                     let old_turn = state.turn_id;
-                                    let was_agent = state.phase.is_agent();
+                                    let was_agent = state.phase.is_agent() || playing;
                                     if was_agent {
                                         state.turn_id += 1;
                                         state.phase = Phase::UserSpeaking;
@@ -745,7 +761,7 @@ impl ConversationCoordinatorNode {
                                         state.first_chunk_emitted = false;
                                         state.last_llm_activity_ms = 0;
                                         state.last_user_start_ms = now;
-                                        state.expect_stale_text_end = true;
+                                        state.expect_stale_text_end = llm_live;
                                         state.cut_since = None;
                                         pending_tap.push(turn_state_json(
                                             state.turn_id,
@@ -792,7 +808,15 @@ impl ConversationCoordinatorNode {
                                     && gap < self.user_speech_debounce_ms;
                                 if !debounced {
                                     let old_turn = state.turn_id;
-                                    let was_agent = state.phase.is_agent();
+                                    let was_agent = state.phase.is_agent() || playing;
+                                    if playing {
+                                        tracing::info!(
+                                            target: "speech_pacing",
+                                            turn = %self.turn_key(old_turn),
+                                            "[Coordinator] the user spoke while the reply \
+                                             was still playing: barge-in"
+                                        );
+                                    }
                                     state.turn_id += 1;
                                     state.phase = Phase::UserSpeaking;
                                     state.text_buffer.clear();
@@ -816,8 +840,9 @@ impl ConversationCoordinatorNode {
                                         state.cut_since = None;
                                         // Expect a possible drained
                                         // `<|text_end|>` from the cancelled
-                                        // turn's LLM stream.
-                                        state.expect_stale_text_end = true;
+                                        // turn's LLM stream, if it was
+                                        // still running.
+                                        state.expect_stale_text_end = llm_live;
                                     }
                                 }
                             } else if is_end && state.phase == Phase::UserSpeaking {
@@ -1221,6 +1246,10 @@ impl SyncStreamingNode for ConversationCoordinatorNode {
         Ok(count)
     }
 }
+
+/// Playout pacing: a reply with at least this much audio (ms) still queued
+/// is being heard, and the user's speech cuts it.
+const PLAYING_MS: f64 = 150.0;
 
 /// How often a playout-paced coordinator looks at its held text.
 const PLAYOUT_TICK: Duration = Duration::from_millis(20);
@@ -2258,6 +2287,60 @@ mod tests {
         let texts: Vec<_> = tick.out.iter().map(|(frame, _)| frame.clone()).collect();
         assert_eq!(find_texts(&texts), vec!["It is good to see you."]);
         assert_eq!(tick.out[0].1, Some(TurnTag::new(turn, 1)));
+    }
+
+    fn cancelled_turns(rx: &mut tokio::sync::broadcast::Receiver<RuntimeData>) -> Vec<u64> {
+        drain_turn_states(rx)
+            .iter()
+            .filter_map(|v| v["cancelled_turn_id"].as_u64())
+            .collect()
+    }
+
+    #[test]
+    fn playout_user_speech_while_the_reply_still_plays_is_a_barge_in() {
+        let (node, session_id, mut rx) = test_rig_with(playout_config(250));
+        let ctrl = control_of(&session_id);
+        drive_with(&node, &session_id, vec![vad_start(), vad_end()]);
+        drive_with(&node, &session_id, vec![llm("Hi there. Good to see you.")]);
+        // 3 s of her reply produced; its text has ended, she is still heard.
+        let t0 = Instant::now();
+        let audio = TurnTag::new("coordinator:1", 0);
+        ctrl.speech_ledger()
+            .audio_produced("tts", &audio, Duration::from_secs(3), t0);
+        drive_with(&node, &session_id, vec![llm("<|text_end|>")]);
+        cancelled_turns(&mut rx);
+        drive_with(&node, &session_id, vec![vad_start()]);
+        assert_eq!(cancelled_turns(&mut rx), vec![1], "the reply is cut");
+        // No LLM stream is draining: the next reply's text_end is honoured.
+        let state = node.states.lock();
+        assert!(!state[&session_id].expect_stale_text_end);
+    }
+
+    #[test]
+    fn playout_user_speech_after_the_reply_has_played_opens_a_turn() {
+        let (node, session_id, mut rx) = test_rig_with(playout_config(250));
+        let ctrl = control_of(&session_id);
+        drive_with(&node, &session_id, vec![vad_start(), vad_end()]);
+        drive_with(&node, &session_id, vec![llm("Hi there.<|text_end|>")]);
+        let t0 = Instant::now();
+        let audio = TurnTag::new("coordinator:1", 0);
+        ctrl.speech_ledger()
+            .audio_produced("tts", &audio, Duration::from_secs(3), t0);
+        let done = crate::transport::turn_audio::AudioReleased {
+            member: "alice".into(),
+            turn_id: "coordinator:1".into(),
+            released_ms: 3000,
+            chunks_released: 1,
+            chunk: 0,
+            flushed: false,
+            drained: true,
+            stream_id: None,
+            queued_ms: None,
+        };
+        ctrl.speech_ledger().released(&done, Instant::now());
+        cancelled_turns(&mut rx);
+        drive_with(&node, &session_id, vec![vad_start()]);
+        assert!(cancelled_turns(&mut rx).is_empty(), "nothing to cut");
     }
 
     #[test]
