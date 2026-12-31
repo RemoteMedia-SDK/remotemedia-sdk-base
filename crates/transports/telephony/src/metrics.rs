@@ -96,6 +96,8 @@ pub(crate) struct CallCounters {
     /// When the last RTP packet came, in microseconds after `started`, plus
     /// one; zero for never.
     last_heard: AtomicU64,
+    /// The same for the first one from the address the caller named.
+    first_audio: AtomicU64,
 }
 
 impl Default for CallCounters {
@@ -119,6 +121,7 @@ impl Default for CallCounters {
             queued_us: zero(),
             tap_dropped: zero(),
             last_heard: zero(),
+            first_audio: zero(),
         }
     }
 }
@@ -133,14 +136,32 @@ impl CallCounters {
     }
 
     pub fn heard(&self, now: Instant) {
-        let at = now.saturating_duration_since(self.started).as_micros() as u64;
-        self.last_heard.store(at + 1, Relaxed);
+        self.last_heard.store(self.stamp(now), Relaxed);
+    }
+
+    /// Audio came from the very address the caller named.
+    pub fn heard_at_named_address(&self, now: Instant) {
+        let _ = self
+            .first_audio
+            .compare_exchange(0, self.stamp(now), Relaxed, Relaxed);
+    }
+
+    pub fn first_audio(&self) -> Option<Instant> {
+        self.moment(&self.first_audio)
+    }
+
+    fn stamp(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_micros() as u64 + 1
+    }
+
+    fn moment(&self, stamp: &AtomicU64) -> Option<Instant> {
+        let at = stamp.load(Relaxed).checked_sub(1)?;
+        Some(self.started + Duration::from_micros(at))
     }
 
     /// When the caller's last RTP packet came.
     pub fn last_heard(&self) -> Option<Instant> {
-        let at = self.last_heard.load(Relaxed).checked_sub(1)?;
-        Some(self.started + Duration::from_micros(at))
+        self.moment(&self.last_heard)
     }
 
     pub fn record_jitter(&self, stats: JitterStats) {

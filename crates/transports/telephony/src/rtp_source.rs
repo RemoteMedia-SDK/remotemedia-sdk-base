@@ -7,6 +7,7 @@
 //! range). Once a source is found nobody else can take over while it is
 //! heard.
 
+use crate::rtp::RtpPacketInfo;
 use ipnet::IpNet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -71,6 +72,11 @@ impl RtpSource {
         }
     }
 
+    /// The caller named this very address.
+    pub fn is_offered(&self, source: SocketAddr) -> bool {
+        self.offered == Some(source)
+    }
+
     /// Judge a valid RTP packet from `source`.
     pub fn admit(&mut self, source: SocketAddr, now: Instant) -> Admission {
         if self.current == Some(source) {
@@ -115,6 +121,61 @@ impl RtpSource {
         self.offered.is_some_and(|offered| offered.ip() == ip)
             || trusted.signalling == Some(ip)
             || trusted.ranges.iter().any(|range| range.contains(&ip))
+    }
+}
+
+/// Packets of one stream that show a caller who speaks to us: a forged
+/// packet, or a handful of them at once, does not.
+const STREAM_PACKETS: u32 = 10;
+/// And the time they take at least; ten packets of 20 ms take 180 ms.
+const STREAM_TIME: Duration = Duration::from_millis(150);
+/// Packets that may be missing between two of them.
+const STREAM_GAP: u16 = 25;
+
+/// Tells a caller's audio stream from stray and forged packets. Fed with the
+/// packets from the address the caller named, which it sends to the port our
+/// answer named: a stream there shows that it has the answer.
+#[derive(Debug, Default)]
+pub(crate) struct StreamProof {
+    stream: Option<Stream>,
+}
+
+#[derive(Debug)]
+struct Stream {
+    ssrc: u32,
+    sequence: u16,
+    timestamp: u32,
+    since: Instant,
+    packets: u32,
+}
+
+impl StreamProof {
+    /// When the stream began, once it is one.
+    pub fn packet(&mut self, packet: &RtpPacketInfo, now: Instant) -> Option<Instant> {
+        if let Some(stream) = &mut self.stream {
+            let ahead = packet.sequence.wrapping_sub(stream.sequence);
+            if stream.ssrc == packet.ssrc && (ahead == 0 || ahead > u16::MAX / 2) {
+                // Doubled or late: says nothing.
+                return None;
+            }
+            let later = packet.timestamp.wrapping_sub(stream.timestamp);
+            if stream.ssrc == packet.ssrc && ahead <= STREAM_GAP && later <= u32::MAX / 2 {
+                stream.sequence = packet.sequence;
+                stream.timestamp = packet.timestamp;
+                stream.packets += 1;
+                let shown = stream.packets >= STREAM_PACKETS
+                    && now.duration_since(stream.since) >= STREAM_TIME;
+                return shown.then_some(stream.since);
+            }
+        }
+        self.stream = Some(Stream {
+            ssrc: packet.ssrc,
+            sequence: packet.sequence,
+            timestamp: packet.timestamp,
+            since: now,
+            packets: 1,
+        });
+        None
     }
 }
 
@@ -201,5 +262,55 @@ mod tests {
                 Admission::Refused
             );
         }
+    }
+
+    fn packet(sequence: u16, ssrc: u32) -> RtpPacketInfo {
+        RtpPacketInfo {
+            payload_type: 0,
+            sequence,
+            timestamp: u32::from(sequence.wrapping_add(100)) * 160,
+            ssrc,
+            marker: false,
+        }
+    }
+
+    #[test]
+    fn a_stream_is_one_even_with_loss_and_reordering() {
+        let start = Instant::now();
+        let mut proof = StreamProof::default();
+        // Every fourth packet is lost, every fifth comes twice, two swap.
+        let mut sent: Vec<u16> = (65_530..65_535)
+            .chain(0..20)
+            .filter(|n| n % 4 != 1)
+            .collect();
+        sent.swap(2, 3);
+        let mut shown = None;
+        for sequence in sent {
+            let at = start + Duration::from_millis(20) * u32::from(sequence.wrapping_sub(65_530));
+            for _ in 0..1 + usize::from(sequence % 5 == 0) {
+                shown = shown.or(proof.packet(&packet(sequence, 7), at));
+            }
+        }
+        assert_eq!(shown, Some(start));
+    }
+
+    #[test]
+    fn forged_packets_are_no_stream() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // A burst; one packet over and over; packets that do not belong
+        // together.
+        let mut burst = StreamProof::default();
+        assert!((0..100).all(|n| burst.packet(&packet(n, 7), at(u64::from(n))).is_none()));
+        let mut same = StreamProof::default();
+        assert!((0..100).all(|n| same.packet(&packet(5, 7), at(20 * n)).is_none()));
+        let mut mixed = StreamProof::default();
+        assert!((0..100).all(|n| mixed
+            .packet(&packet(n * 300, 7), at(20 * u64::from(n)))
+            .is_none()));
+        let mut senders = StreamProof::default();
+        assert!((0..100).all(|n| senders
+            .packet(&packet(n, u32::from(n)), at(20 * u64::from(n)))
+            .is_none()));
     }
 }

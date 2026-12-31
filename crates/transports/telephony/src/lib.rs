@@ -32,7 +32,7 @@ pub mod siprec;
 pub mod tap;
 pub mod transport;
 
-pub use call::{ActiveCall, CallEvent, CallHandle, CallInfo, CallReport, EndCause};
+pub use call::{ActiveCall, AnswerProof, CallEvent, CallHandle, CallInfo, CallReport, EndCause};
 pub use call_stream::SessionScope;
 pub use config::{
     AudioCodec, ConferenceConfig, HermesToolConfig, JitterConfig, SipAccessMode,

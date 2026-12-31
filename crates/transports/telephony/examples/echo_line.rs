@@ -10,7 +10,7 @@
 //! | `reject=486` | refuse every call with this status |
 //! | `hangup_ms=5000` | hang up this long after the answer |
 //! | `media_timeout_ms=30000` | when a silent caller is given up |
-//! | `record=DIR` | write both directions of each call, 16 bit mono |
+//! | `record=DIR` | write both directions of each call, mu-law mono (`sox -t ul -r 8000`) |
 //! | `transfer=sip:...` | where `*` sends the caller |
 //!
 //! `#` hangs up. Events and the final report go to the standard output.
@@ -167,17 +167,23 @@ async fn record(mut tap: CallTap, path: std::path::PathBuf) -> std::io::Result<(
     let mut next = 0;
     while let Some(frame) = tap.recv().await {
         // Frames dropped because the disk was slow.
-        for _ in next..frame.index {
-            sent.write_all(&vec![0; frame.sent.len() * 2])?;
-            received.write_all(&vec![0; frame.received.len() * 2])?;
-        }
+        let missing = (frame.index - next) as usize;
         next = frame.index + 1;
         for (file, samples) in [(&mut sent, &frame.sent), (&mut received, &frame.received)] {
-            for sample in samples.iter() {
-                file.write_all(&sample.to_le_bytes())?;
-            }
+            let silence = std::iter::repeat_n(&0, missing * samples.len());
+            let bytes: Vec<u8> = silence.chain(samples.iter()).map(|x| mulaw(*x)).collect();
+            file.write_all(&bytes)?;
         }
     }
     sent.flush()?;
     received.flush()
+}
+
+/// One sample as G.711 mu-law.
+fn mulaw(sample: i16) -> u8 {
+    let level = (u32::from(sample.unsigned_abs()) + 132).min(32_767);
+    let exponent = level.ilog2() - 7;
+    let mantissa = (level >> (exponent + 3)) & 15;
+    let sign = if sample < 0 { 0x80 } else { 0 };
+    !(sign | (exponent << 4) as u8 | mantissa as u8)
 }

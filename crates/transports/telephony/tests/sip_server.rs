@@ -53,6 +53,8 @@ struct Phone {
     call_id: String,
     cseq: u32,
     to_tag: String,
+    /// The Contact of the server's 200, where a proper phone sends requests.
+    target: String,
     media: Option<SocketAddr>,
     packetizer: RtpOutboundMediaSession,
 }
@@ -66,6 +68,7 @@ impl Phone {
             call_id: call_id.into(),
             cseq: 1,
             to_tag: String::new(),
+            target: "sip:+15550100@127.0.0.1".into(),
             media: None,
             packetizer: RtpOutboundMediaSession::new(AudioCodec::Pcmu, 0, 7, 65_500, 0, 20)
                 .unwrap(),
@@ -95,12 +98,13 @@ impl Phone {
         };
         let extra = if extra == "refused" { "" } else { extra };
         format!(
-            "{method} sip:+15550100@127.0.0.1 SIP/2.0\r\n\
+            "{method} {} SIP/2.0\r\n\
              Via: SIP/2.0/UDP {me};branch=z9hG4bK{}{branch};rport\r\n\
              From: \"A\" <sip:+15550199@127.0.0.1>;tag=phone\r\n\
              To: <sip:+15550100@127.0.0.1>{tag}\r\n\
              Call-ID: {}\r\nCSeq: {cseq} {method}\r\nContact: <sip:a@{me}>\r\n\
              {extra}Content-Length: {}\r\n\r\n{body}",
+            self.target,
             self.call_id,
             self.call_id,
             body.len(),
@@ -293,7 +297,7 @@ async fn repeated_requests_get_the_same_answers_and_start_one_call() {
     assert_eq!(phone.receive().await, goodbye);
     let report = end_of(&mut call).await;
     assert_eq!(report.cause, EndCause::CallerHangup);
-    assert!(report.answered_at.is_some());
+    assert_eq!(report.answer_proof, Some(AnswerProof::Ack));
     assert!(report.duration >= Duration::from_millis(1500), "{report:?}");
     assert!(report.duration < Duration::from_millis(2500), "{report:?}");
     assert_eq!(server.active_calls(), 0);
@@ -386,6 +390,124 @@ async fn an_answer_nobody_acknowledges_is_given_up() {
         (report.answered_at, report.duration),
         (None, Duration::ZERO)
     );
+}
+
+/// A call whose ACKs are all lost, as far as the server's 200.
+async fn unacknowledged(server: &SipServer, name: &str, rings: bool) -> (Phone, ActiveCall) {
+    let mut phone = Phone::new(server, name).await;
+    phone.invite().await;
+    phone.expect("SIP/2.0 100").await;
+    let incoming = server.next_call().await.unwrap();
+    if rings {
+        incoming.ringing().await;
+        phone.expect("SIP/2.0 180").await;
+    }
+    let call = incoming.accept(AcceptOptions::new(echo())).await.unwrap();
+    let answer = phone.expect("SIP/2.0 200").await;
+    phone.take_answer(&answer);
+    (phone, call)
+}
+
+fn about(time: Duration, ms: u64) -> bool {
+    (ms - 40..ms + 250).contains(&(time.as_millis() as u64))
+}
+
+#[tokio::test]
+async fn a_caller_whose_acks_are_lost_is_billed_from_the_answer() {
+    let server = server(config()).await;
+    // Silent, and then a goodbye: from the first 200, not a repeat.
+    let (phone, mut call) = unacknowledged(&server, "bye", false).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    phone.send(&phone.message("BYE", 2, "", "")).await;
+    let report = end_of(&mut call).await;
+    assert_eq!(report.answer_proof, Some(AnswerProof::Bye));
+    assert_eq!(report.cause, EndCause::CallerHangup);
+    assert!(about(report.duration, 800), "{report:?}");
+
+    // A few packets of audio tell better when it began, but only the goodbye
+    // makes them count.
+    let (mut phone, mut call) = unacknowledged(&server, "little", false).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone.speak(0.1, 5).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(call.handle().answered_at(), None);
+    phone.send(&phone.message("BYE", 2, "", "")).await;
+    let report = end_of(&mut call).await;
+    assert_eq!(report.answer_proof, Some(AnswerProof::Bye));
+    assert!(about(report.duration, 380), "{report:?}");
+}
+
+#[tokio::test]
+async fn a_goodbye_after_ringing_must_know_the_answer() {
+    let server = server(config()).await;
+    // Our tag was in the 180 as well: this caller may never have seen a 200.
+    let (phone, mut call) = unacknowledged(&server, "early", true).await;
+    phone.send(&phone.message("BYE", 2, "", "")).await;
+    let report = end_of(&mut call).await;
+    assert_eq!(report.cause, EndCause::CallerHangup);
+    assert_eq!((report.answered_at, report.answer_proof), (None, None));
+    assert_eq!(report.duration, Duration::ZERO);
+
+    let mut phone = Phone::new(&server, "contact").await;
+    phone.invite().await;
+    phone.expect("SIP/2.0 100").await;
+    let incoming = server.next_call().await.unwrap();
+    incoming.ringing().await;
+    let ringing = phone.expect("SIP/2.0 180").await;
+    let mut call = incoming.accept(AcceptOptions::new(echo())).await.unwrap();
+    let answer = phone.expect("SIP/2.0 200").await;
+    assert_ne!(header(&ringing, "Contact"), header(&answer, "Contact"));
+    phone.take_answer(&answer);
+    phone.target = header(&answer, "Contact").trim_matches(['<', '>']).into();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone.send(&phone.message("BYE", 2, "", "")).await;
+    let report = end_of(&mut call).await;
+    assert_eq!(report.answer_proof, Some(AnswerProof::Bye));
+    assert!(about(report.duration, 300), "{report:?}");
+}
+
+#[tokio::test]
+async fn a_speaking_caller_has_the_answer_and_a_forger_does_not() {
+    let server = server(config()).await;
+    let (mut phone, mut call) = unacknowledged(&server, "speaks", true).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = std::time::SystemTime::now();
+    phone.speak(0.1, 15).await;
+    let Some(CallEvent::Answered { at }) = call.next_event().await else {
+        panic!("not answered");
+    };
+    assert!(at.duration_since(before).unwrap() < Duration::from_millis(60));
+    // The late ACK changes nothing.
+    phone.ack(1).await;
+    phone.speak(0.1, 5).await;
+    phone.send(&phone.message("BYE", 2, "", "")).await;
+    let report = end_of(&mut call).await;
+    assert_eq!(report.answer_proof, Some(AnswerProof::CallerAudio));
+    assert_eq!(report.answered_at, Some(at));
+    assert!(about(report.duration, 380), "{report:?}");
+
+    let (mut victim, mut call) = unacknowledged(&server, "forged", false).await;
+    // All at once, with the caller's own address.
+    for _ in 0..50 {
+        let packet = victim
+            .packetizer
+            .packetize_audio_datagram(&[0.1; 160])
+            .unwrap();
+        let to = victim.media.unwrap();
+        victim.rtp.send_to(&packet, to).await.unwrap();
+    }
+    // As long as a caller would, from another port of the caller's machine.
+    let real = std::mem::replace(
+        &mut victim.rtp,
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    );
+    victim.speak(0.1, 30).await;
+    victim.rtp = real;
+    assert_eq!(call.handle().answered_at(), None);
+    let handle = call.handle();
+    tokio::spawn(async move { handle.hangup("test").await });
+    let report = end_of(&mut call).await;
+    assert_eq!((report.answered_at, report.answer_proof), (None, None));
 }
 
 #[tokio::test]

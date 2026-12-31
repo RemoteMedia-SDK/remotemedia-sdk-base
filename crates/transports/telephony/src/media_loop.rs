@@ -32,7 +32,7 @@ use crate::metrics::{CallCounters, CallStats};
 use crate::rtp::{
     OutboundFrame, RtpMediaSession, RtpOutboundMediaSession, RtpPacket, RtpPortLease,
 };
-use crate::rtp_source::{Admission, RtpSource, TrustedSources};
+use crate::rtp_source::{Admission, RtpSource, StreamProof, TrustedSources};
 use crate::session::ParticipantRole;
 use crate::tap::TapSender;
 use crate::transport::AcceptedCall;
@@ -83,6 +83,15 @@ pub enum MediaEnd {
     SocketFailed,
     /// Nothing came from the caller for `media_timeout`.
     CallerSilent,
+}
+
+/// What the media tells the call's signalling.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MediaNotice {
+    /// A key was pressed; once per press.
+    Digit(char),
+    /// The caller speaks to us since then, from the address it named.
+    CallerAudio(Instant),
 }
 
 /// A change to a running call's media (answer confirmed, re-INVITE).
@@ -263,8 +272,7 @@ pub struct CallMedia {
     pub trusted_sources: Option<TrustedSources>,
     pub(crate) counters: Arc<CallCounters>,
     pub(crate) tap: Option<TapSender>,
-    /// Keypad digits, once per press.
-    pub(crate) digits: Option<mpsc::UnboundedSender<char>>,
+    pub(crate) notices: Option<mpsc::UnboundedSender<MediaNotice>>,
     pub(crate) updates: Option<mpsc::UnboundedReceiver<MediaUpdate>>,
     /// Held so the RTP port stays allocated while the call runs.
     _rtp_port: Option<RtpPortLease>,
@@ -341,7 +349,7 @@ impl CallMedia {
             trusted_sources: None,
             counters: Arc::default(),
             tap: None,
-            digits: None,
+            notices: None,
             updates: None,
             _rtp_port: Some(rtp_port),
         }
@@ -380,7 +388,7 @@ impl CallMedia {
             trusted_sources: None,
             counters: Arc::default(),
             tap: None,
-            digits: None,
+            notices: None,
             updates: None,
             _rtp_port: None,
         }
@@ -518,6 +526,8 @@ const MAX_DATAGRAM: usize = 1500;
 struct RunningCall {
     media: CallMedia,
     source: RtpSource,
+    /// Taken when it has shown the caller's stream.
+    stream_proof: Option<StreamProof>,
     dtmf: DtmfDetector,
     /// False while the caller has the call on hold.
     sending: bool,
@@ -542,6 +552,7 @@ impl RunningCall {
             .filter(|addr| !addr.ip().is_unspecified() && addr.port() != 0);
         Self {
             source: RtpSource::new(remote, media.trusted_sources.clone()),
+            stream_proof: media.notices.is_some().then(StreamProof::default),
             dtmf: DtmfDetector::default(),
             sending: true,
             input: VecDeque::new(),
@@ -733,6 +744,16 @@ impl RunningCall {
         }
         self.heard = now;
         counters.heard(now);
+        if self.source.is_offered(source) {
+            counters.heard_at_named_address(now);
+            let proof = self.stream_proof.as_mut();
+            if let Some(since) = proof.and_then(|proof| proof.packet(&packet.info, now)) {
+                self.stream_proof = None;
+                if let Some(notices) = &self.media.notices {
+                    let _ = notices.send(MediaNotice::CallerAudio(since));
+                }
+            }
+        }
         CallCounters::add(&counters.packets_in, 1);
         CallCounters::add(&counters.bytes_in, packet.payload.len() as u64);
 
@@ -746,8 +767,8 @@ impl RunningCall {
             let digit =
                 self.dtmf
                     .packet(packet.info.timestamp, packet.info.marker, &packet.payload);
-            if let (Some(digit), Some(digits)) = (digit, &self.media.digits) {
-                let _ = digits.send(digit);
+            if let (Some(digit), Some(notices)) = (digit, &self.media.notices) {
+                let _ = notices.send(MediaNotice::Digit(digit));
             }
         }
 

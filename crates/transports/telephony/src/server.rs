@@ -30,11 +30,11 @@
 //! tries the next server. SIP over UDP, RFC 3261, answering side only.
 
 use crate::access::{parse_ranges, AccessControl};
-use crate::call::{ActiveCall, Call, CallEvent, CallInfo, EndCause};
+use crate::call::{ActiveCall, AnswerProof, Call, CallEvent, CallInfo, EndCause, Moment};
 use crate::call_stream::{self, SessionFlushes, SessionScope};
 use crate::codec::CodecMap;
 use crate::dtmf;
-use crate::media_loop::{CallAudioSender, CallMedia, MediaEnd, MediaUpdate};
+use crate::media_loop::{CallAudioSender, CallMedia, MediaEnd, MediaNotice, MediaUpdate};
 use crate::metrics::CallCounters;
 use crate::rtp::{RtpMediaSession, RtpOutboundMediaSession, RtpPortAllocator};
 use crate::rtp_source::TrustedSources;
@@ -180,6 +180,8 @@ struct Invite {
     cancelled: watch::Sender<bool>,
     /// The caller acknowledged our refusal.
     acked: watch::Sender<bool>,
+    /// The caller was told that it rings.
+    rang: AtomicBool,
 }
 
 /// A received request with what is needed to answer it.
@@ -220,7 +222,12 @@ struct Dialog {
     /// The caller's: `From` of its requests.
     remote: String,
     /// Host and port we are reached at.
-    contact: String,
+    host: String,
+    /// In the Contact of our 200 and nowhere before it, so whoever sends
+    /// requests there has our answer.
+    token: String,
+    /// Our tag was given out with a `180` already and proves nothing alone.
+    rang: bool,
     call: Arc<Call>,
     state: Mutex<DialogState>,
 }
@@ -382,6 +389,7 @@ impl IncomingCall {
 
     /// Tell the caller that it rings (`180`).
     pub async fn ringing(&self) {
+        self.invite.rang.store(true, Ordering::Release);
         let response = self.inner.answer(
             &self.invite.request,
             180,
@@ -490,7 +498,7 @@ struct OpenedCall {
     call: Arc<Call>,
     active: ActiveCall,
     media: CallMedia,
-    digits: mpsc::UnboundedReceiver<char>,
+    notices: mpsc::UnboundedReceiver<MediaNotice>,
     audio: LocalAudio,
     max_duration: Option<Duration>,
 }
@@ -947,6 +955,7 @@ impl Inner {
             received: Instant::now(),
             cancelled: watch::channel(false).0,
             acked: watch::channel(false).0,
+            rang: AtomicBool::new(false),
             request,
         });
         self.state().transactions.insert(
@@ -1104,7 +1113,7 @@ impl Inner {
     }
 
     fn contact_header(&self, peer: SocketAddr) -> (&'static str, String) {
-        ("Contact", contact(&self.own_host(peer)))
+        ("Contact", contact("remotemedia", &self.own_host(peer)))
     }
 
     // ─── Answering ──────────────────────────────────────────────────────
@@ -1229,8 +1238,8 @@ impl Inner {
             media.tap = Some(sender);
             tap
         });
-        let (digit_tx, digits) = mpsc::unbounded_channel();
-        media.digits = Some(digit_tx);
+        let (notice_tx, notices) = mpsc::unbounded_channel();
+        media.notices = Some(notice_tx);
         let (update_tx, updates) = mpsc::unbounded_channel();
         media.updates = Some(updates);
 
@@ -1247,7 +1256,7 @@ impl Inner {
             call,
             active,
             media,
-            digits,
+            notices,
             audio,
             max_duration: options.max_duration,
         })
@@ -1263,15 +1272,16 @@ impl Inner {
             call,
             active,
             media,
-            digits,
+            notices,
             audio,
             max_duration,
         } = opened;
         let request = &invite.request;
         let message = &request.message;
-        let own_host = self.own_host(request.peer);
+        let host = self.own_host(request.peer);
+        let token = random_tag();
         let mut headers = vec![
-            ("Contact", contact(&own_host)),
+            ("Contact", contact(&token, &host)),
             ("Allow", ALLOW.to_string()),
         ];
         headers.extend(session_timer(message));
@@ -1293,7 +1303,9 @@ impl Inner {
                 remote_tag: message.from_tag().to_string(),
             },
             local: format!("{to};tag={}", invite.local_tag),
-            contact: own_host,
+            host,
+            token,
+            rang: invite.rang.load(Ordering::Acquire),
             state: Mutex::new(DialogState {
                 remote_target: sip::uri(message.header("contact").unwrap_or(&from)).to_string(),
                 route_set: message
@@ -1322,6 +1334,7 @@ impl Inner {
         self.state()
             .dialogs
             .insert(dialog.id.clone(), Arc::clone(&dialog));
+        let _ = call.accepted.set(Moment::now());
         if !self.decide(invite, &response) {
             self.state().dialogs.remove(&dialog.id);
             return Err(Error::CallCancelled);
@@ -1352,7 +1365,7 @@ impl Inner {
         tokio::spawn(async move {
             let Signalling { inner, dialog } = &*signalling;
             Arc::clone(inner)
-                .run_call(Arc::clone(dialog), media, digits, max_duration)
+                .run_call(Arc::clone(dialog), media, notices, max_duration)
                 .await;
         });
         Ok(active)
@@ -1363,7 +1376,7 @@ impl Inner {
         self: Arc<Self>,
         dialog: Arc<Dialog>,
         media: CallMedia,
-        mut digits: mpsc::UnboundedReceiver<char>,
+        mut notices: mpsc::UnboundedReceiver<MediaNotice>,
         max_duration: Option<Duration>,
     ) {
         let call = &dialog.call;
@@ -1385,7 +1398,7 @@ impl Inner {
             tokio::select! {
                 biased;
                 _ = until(&mut ending, Option::is_some) => break,
-                Some(digit) = digits.recv() => call.digit(digit, false),
+                Some(notice) = notices.recv() => call.noticed(notice),
                 _ = &mut time_is_up => call.end(EndCause::MaxDuration),
                 ended = &mut media => {
                     media_running = false;
@@ -1410,8 +1423,8 @@ impl Inner {
             warn!("call {}: media did not stop, aborted", call.call_id);
             media.abort();
         }
-        while let Ok(digit) = digits.try_recv() {
-            call.digit(digit, false);
+        while let Ok(notice) = notices.try_recv() {
+            call.noticed(notice);
         }
         if let Some(control) = &call.control {
             control.publish_media_lost(&call.leg_id, "telephony", &call.call_id);
@@ -1470,7 +1483,7 @@ impl Inner {
             return;
         };
         acknowledged.acked.send_replace(true);
-        dialog.call.answer_acknowledged();
+        dialog.call.answer_proven(AnswerProof::Ack, Instant::now());
         if acknowledged.our_offer {
             let answer = sdp_body(message)
                 .ok()
@@ -1510,11 +1523,13 @@ impl Inner {
                     .transfer
                     .as_ref()
                     .is_some_and(|transfer| transfer.accepted);
-                dialog.call.end(if transferred {
+                let cause = if transferred {
                     EndCause::Host(TRANSFERRED_CAUSE.into())
                 } else {
                     EndCause::CallerHangup
-                });
+                };
+                let proven = !dialog.rang || sip::uri(&request.uri).contains(&dialog.token);
+                dialog.call.caller_hung_up(proven, cause);
                 self.respond(&request, 200, &[], None).await;
             }
             "INVITE" | "UPDATE" => self.receive_change(dialog, request, cseq).await,
@@ -1578,7 +1593,7 @@ impl Inner {
             dialog.state().remote_target = sip::uri(target).to_string();
         }
         let mut headers = vec![
-            ("Contact", contact(&dialog.contact)),
+            ("Contact", contact(&dialog.token, &dialog.host)),
             ("Allow", ALLOW.to_string()),
         ];
         headers.extend(session_timer(&request.message));
@@ -1736,7 +1751,7 @@ impl Signalling {
         info!("call {}: transfer", dialog.call.call_id);
         let headers = format!(
             "Contact: {}\r\nRefer-To: <{target}>\r\nReferred-By: <{}>\r\n",
-            contact(&dialog.contact),
+            contact(&dialog.token, &dialog.host),
             sip::uri(&dialog.local),
         );
         match self.inner.request(dialog, "REFER", &headers).await {
@@ -1845,7 +1860,7 @@ impl Dialog {
             "{method} {uri} SIP/2.0\r\n\
              Via: SIP/2.0/UDP {};branch={branch};rport\r\n\
              Max-Forwards: 70\r\n",
-            self.contact
+            self.host
         );
         for route in &routes {
             message.push_str(&format!("Route: {route}\r\n"));
@@ -1876,8 +1891,8 @@ fn renegotiated(agreed: &Agreed, remote: Option<SocketAddr>, send: bool) -> Medi
     }
 }
 
-fn contact(host: &str) -> String {
-    format!("<sip:remotemedia@{host}>")
+fn contact(user: &str, host: &str) -> String {
+    format!("<sip:{user}@{host}>")
 }
 
 /// Agree to the caller refreshing the call from time to time (RFC 4028), if

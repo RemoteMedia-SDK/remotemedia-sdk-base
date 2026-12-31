@@ -1,7 +1,7 @@
 //! One call as its host sees it: what it is, what happens in it, how it
 //! ends, and what to bill.
 
-use crate::media_loop::MediaUpdate;
+use crate::media_loop::{MediaNotice, MediaUpdate};
 use crate::metrics::{CallCounters, CallStats};
 use crate::server::Signalling;
 use crate::tap::CallTap;
@@ -56,9 +56,10 @@ impl CallInfo {
 /// Something that happened in a running call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallEvent {
-    /// The caller acknowledged the answer: the call is up and billable.
+    /// The caller has our answer: the call is up and billable. See
+    /// [`AnswerProof`].
     Answered {
-        /// When the ACK arrived.
+        /// Since when.
         at: SystemTime,
     },
     /// The caller pressed a key: `0`-`9`, `*`, `#` or `A`-`D`. Once per
@@ -99,6 +100,20 @@ pub enum EndCause {
     Failed(String),
 }
 
+/// How we know that the caller had our answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerProof {
+    /// It acknowledged it.
+    Ack,
+    /// It sent us audio from the address it had named, though no ACK had
+    /// arrived. The call counts from the first packet of that audio.
+    CallerAudio,
+    /// It hung up with a BYE that only somebody with our answer can send,
+    /// and neither an ACK nor enough audio had arrived. The call counts from
+    /// its first audio packet or, without any, from our first `200 OK`.
+    Bye,
+}
+
 /// How a call went. Times come from one monotonic clock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallReport {
@@ -108,8 +123,11 @@ pub struct CallReport {
     pub sip_call_id: String,
     /// Why it ended.
     pub cause: EndCause,
-    /// When the caller acknowledged the answer; `None` if never.
+    /// When the caller had our answer, never before that was first sent;
+    /// `None` if nothing shows that it got it.
     pub answered_at: Option<SystemTime>,
+    /// What shows it.
+    pub answer_proof: Option<AnswerProof>,
     /// When the caller's BYE came or ours was due.
     pub ended_at: SystemTime,
     /// From answer to end; zero if never answered.
@@ -134,6 +152,15 @@ impl Moment {
             mono: Instant::now(),
         }
     }
+
+    /// `at` on both clocks, or this moment if that was before it.
+    fn later(self, at: Instant) -> Self {
+        let passed = at.saturating_duration_since(self.mono);
+        Self {
+            wall: self.wall + passed,
+            mono: self.mono + passed,
+        }
+    }
 }
 
 /// The state of one call, shared by its signalling, its media and its host.
@@ -146,7 +173,9 @@ pub(crate) struct Call {
     pub counters: Arc<CallCounters>,
     pub updates: mpsc::UnboundedSender<MediaUpdate>,
     events: mpsc::Sender<CallEvent>,
-    pub answered: watch::Sender<Option<Moment>>,
+    /// When our answer was first sent.
+    pub accepted: OnceLock<Moment>,
+    pub answered: watch::Sender<Option<(Moment, AnswerProof)>>,
     /// Set once, by whoever ends the call first.
     pub ending: watch::Sender<Option<(EndCause, Moment)>>,
     pub report: watch::Sender<Option<CallReport>>,
@@ -178,6 +207,7 @@ impl Call {
             counters,
             updates,
             events,
+            accepted: OnceLock::new(),
             answered: watch::channel(None).0,
             ending: watch::channel(None).0,
             report: watch::channel(None).0,
@@ -204,18 +234,32 @@ impl Call {
         self.ending.borrow().is_some()
     }
 
-    /// The caller's ACK of the answer arrived.
-    pub fn answer_acknowledged(&self) {
-        let moment = Moment::now();
+    /// The caller has our answer, since `at`. The first proof counts, and no
+    /// call is answered before we did.
+    pub fn answer_proven(&self, proof: AnswerProof, at: Instant) {
+        let Some(accepted) = self.accepted.get() else {
+            return;
+        };
         if self.is_ending() || self.answered.borrow().is_some() {
             return;
         }
-        self.answered.send_replace(Some(moment));
+        let moment = accepted.later(at);
+        self.answered.send_replace(Some((moment, proof)));
         self.publish(CallEvent::Answered { at: moment.wall });
         let _ = self.updates.send(MediaUpdate::Answered);
         if let Some(control) = &self.control {
             control.publish_media_ready(&self.leg_id, "telephony", &self.call_id);
         }
+    }
+
+    /// The caller hung up, and `proven`: in a way only somebody with our
+    /// answer can.
+    pub fn caller_hung_up(&self, proven: bool, cause: EndCause) {
+        if let (true, Some(accepted)) = (proven, self.accepted.get()) {
+            let since = self.counters.first_audio().unwrap_or(accepted.mono);
+            self.answer_proven(AnswerProof::Bye, since);
+        }
+        self.end(cause);
     }
 
     /// The caller pressed a key.
@@ -234,6 +278,15 @@ impl Call {
             digit,
             at: SystemTime::now(),
         });
+    }
+
+    pub fn noticed(&self, notice: MediaNotice) {
+        match notice {
+            MediaNotice::Digit(digit) => self.digit(digit, false),
+            MediaNotice::CallerAudio(since) => {
+                self.answer_proven(AnswerProof::CallerAudio, since);
+            }
+        }
     }
 
     pub fn publish(&self, event: CallEvent) {
@@ -257,9 +310,10 @@ impl Call {
             call_id: self.call_id.clone(),
             sip_call_id: self.info.sip_call_id.clone(),
             cause,
-            answered_at: answered.map(|answered| answered.wall),
+            answered_at: answered.map(|(answered, _)| answered.wall),
+            answer_proof: answered.map(|(_, proof)| proof),
             ended_at: ended.wall,
-            duration: answered.map_or(Duration::ZERO, |answered| {
+            duration: answered.map_or(Duration::ZERO, |(answered, _)| {
                 ended.mono.saturating_duration_since(answered.mono)
             }),
             last_caller_media_at: self.counters.last_heard().and_then(|heard| {
@@ -370,9 +424,12 @@ impl CallHandle {
         self.call.counters.snapshot()
     }
 
-    /// When the caller acknowledged the answer.
+    /// When the caller had our answer.
     pub fn answered_at(&self) -> Option<SystemTime> {
-        self.call.answered.borrow().map(|answered| answered.wall)
+        self.call
+            .answered
+            .borrow()
+            .map(|(answered, _)| answered.wall)
     }
 
     /// Hang up: the audio stops at once and the caller gets a BYE, repeated

@@ -21,8 +21,10 @@ decoded audio frames and emit audio for RTP packetization.
   retransmission, digits or counters.
 - A full or draining server answers `503 Service Unavailable`, so a carrier
   tries the next one. Call `set_draining(true)` before an update.
-- The billable time is `CallReport::duration`: from the caller's ACK to the
-  BYE. A call that was never acknowledged has none.
+- The billable time is `CallReport::duration`, from the answer to the BYE.
+  `answer_proof` tells what shows that the caller had the answer: its ACK, a
+  stream of audio from the address in its SDP, or its BYE. Without any of
+  them the duration is zero.
 - A call whose caller fell silent on the network (a lost BYE) ends after
   `media_timeout_ms`, 30 s by default. `last_caller_media_at` tells when the
   caller was last there.
@@ -54,8 +56,8 @@ over loopback, December 2026. Asterisk 20.6, baresip 1.0 and SIPp 3.7 called:
 | baresip killed; Asterisk with every BYE lost (timeout set to 5 s) | ended with `MediaTimeout` 5.0 s after the last packet |
 | Asterisk, transfer to an extension, and to one that does not exist | `transferred`; `404` and the call went on |
 
-A caller that hangs up before any of its ACKs got through has no
-`answered_at`: 8 of the 200 two-second calls with 20 % loss.
+Of 600 calls of 2 s with 20 % loss, 572 were known to be answered by their
+ACK and 28, whose ACKs were all lost, by their BYE; none went unbilled.
 The 47-minute test (`a_long_call_keeps_its_audio`) runs 140,000 packets
 through one call in some seconds.
 
