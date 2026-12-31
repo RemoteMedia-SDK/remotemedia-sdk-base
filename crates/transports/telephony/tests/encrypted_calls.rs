@@ -1,6 +1,9 @@
 //! Calls over TLS with SRTP, and what happens to those that should be and
 //! are not.
 
+// See `provider` in `src/tls.rs`.
+#![allow(deprecated)]
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use remotemedia_core::manifest::{Manifest, NodeManifest};

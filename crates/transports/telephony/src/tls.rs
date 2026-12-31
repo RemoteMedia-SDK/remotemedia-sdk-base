@@ -2,7 +2,7 @@
 //! connections, and where one message ends and the next begins.
 
 use crate::{Error, Result, SipTlsConfig};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -292,7 +292,7 @@ impl Files {
         // Without the parser's words, which may quote the file.
         let key = PrivateKeyDer::from_pem_slice(&self.key)
             .map_err(|_| Error::InvalidConfig("no private key in the TLS key file".into()))?;
-        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        let config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .and_then(|builder| builder.with_no_client_auth().with_single_cert(certs, key))
             .map_err(|error| Error::InvalidConfig(format!("TLS certificate: {error}")))?;
@@ -312,6 +312,14 @@ fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
         .ok_or_else(|| Error::InvalidConfig("no certificate in the TLS certificate file".into()))
 }
 
+/// The cryptography the rest of the workspace is built with.
+fn provider() -> Arc<CryptoProvider> {
+    // Deprecated for want of post-quantum key exchange, which phone carriers
+    // do not offer; the alternative is another native library to build.
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn client(config: &SipTlsConfig) -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();
     match &config.ca_path {
@@ -324,7 +332,7 @@ fn client(config: &SipTlsConfig) -> Result<TlsConnector> {
         }
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let config = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(|error| Error::InvalidConfig(format!("TLS: {error}")))?
         .with_root_certificates(roots)
