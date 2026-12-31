@@ -13,6 +13,10 @@ decoded audio frames and emit audio for RTP packetization.
 - Use `allowed_peers` for SBC/PBX allow-listing.
 - Keep trunk credentials outside manifests; inject them through deployment
   configuration or secret stores.
+- Every call runs in an engine session of its own. Set `shared_session_key`
+  only for conferences: all calls of that server then hear each other.
+- A full server answers `503 Service Unavailable`, so a carrier tries the
+  next one.
 - TLS/SRTP fields are intentionally left as future-compatible config
   boundaries; the initial gateway supports SIP/RTP UDP.
 

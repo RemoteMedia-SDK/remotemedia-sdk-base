@@ -53,6 +53,16 @@ pub enum CallSessionState {
     Failed,
 }
 
+impl CallSessionState {
+    /// The call has ended, normally or not.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Terminated | Self::Failed)
+    }
+}
+
+/// Ended sessions kept for lookups before they are forgotten.
+const MAX_ENDED_SESSIONS: usize = 1_024;
+
 /// Metadata describing one active or recently terminated call session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallSession {
@@ -108,13 +118,21 @@ impl CallSessionRegistry {
             .write()
             .map_err(|_| Error::Session("call session registry lock poisoned".to_string()))?;
 
-        if sessions.contains_key(&session.call_id) {
+        if sessions
+            .get(&session.call_id)
+            .is_some_and(|known| !known.state.is_over())
+        {
             return Err(Error::Session(format!(
                 "call session already exists: {}",
                 session.call_id
             )));
         }
 
+        if sessions.len() >= MAX_ENDED_SESSIONS
+            && sessions.values().filter(|s| s.state.is_over()).count() >= MAX_ENDED_SESSIONS
+        {
+            sessions.retain(|_, session| !session.state.is_over());
+        }
         sessions.insert(session.call_id.clone(), session);
         Ok(())
     }
@@ -147,6 +165,15 @@ impl CallSessionRegistry {
             .read()
             .map_err(|_| Error::Session("call session registry lock poisoned".to_string()))?;
         Ok(sessions.len())
+    }
+
+    /// Number of sessions that have not ended.
+    pub fn active_len(&self) -> Result<usize> {
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| Error::Session("call session registry lock poisoned".to_string()))?;
+        Ok(sessions.values().filter(|s| !s.state.is_over()).count())
     }
 
     /// Return all tracked call IDs.

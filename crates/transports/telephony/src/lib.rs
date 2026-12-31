@@ -7,6 +7,7 @@
 
 #![warn(clippy::all)]
 
+pub mod call_stream;
 pub mod codec;
 pub mod conference;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod sip;
 pub mod siprec;
 pub mod transport;
 
+pub use call_stream::SessionScope;
 pub use config::{
     AudioCodec, ConferenceConfig, HermesToolConfig, JitterConfig, SipAccessMode,
     SipRateLimitConfig, TelephonyTransportConfig,

@@ -170,7 +170,10 @@ pub struct TelephonyTransportConfig {
     pub rate_limit: SipRateLimitConfig,
     /// Enable SIPREC mirrored-call ingestion.
     pub enable_siprec: bool,
-    /// Optional logical key for sharing one core pipeline session across transports.
+    /// Put every call into the one pipeline session with this key, for
+    /// conferences and for sharing a session with other transports: all of
+    /// its members hear the same outputs. Unset (the default), each call has
+    /// a private session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_session_key: Option<String>,
     /// Conference and media-injection behavior.

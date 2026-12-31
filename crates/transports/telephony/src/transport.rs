@@ -1,5 +1,6 @@
 //! Telephony transport implementation.
 
+use crate::call_stream::{self, SessionScope};
 use crate::codec::CodecMap;
 use crate::rtp::{RtpPortAllocator, RtpPortLease};
 use crate::sdp::NegotiatedAudio;
@@ -21,10 +22,9 @@ use remotemedia_core::manifest::Manifest;
 use remotemedia_core::transport::session_control::SessionControl;
 use remotemedia_core::transport::turn_audio::FlushTarget;
 use remotemedia_core::transport::{
-    data::participant, Participant, ParticipantSessionHandle, PipelineExecutor, PipelineTransport,
-    SharedPipelineOutputReceivers, StreamSession, TransportData,
+    data::participant, Participant, PipelineExecutor, PipelineTransport, StreamSession,
+    TransportData,
 };
-use remotemedia_core::Result as CoreResult;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -75,45 +75,6 @@ impl Default for PeerRateState {
 enum PeerAccess {
     Allowed,
     Rejected,
-}
-
-struct TelephonyParticipantStream {
-    participant: ParticipantSessionHandle,
-    outputs: SharedPipelineOutputReceivers,
-    closed: bool,
-}
-
-#[async_trait]
-impl StreamSession for TelephonyParticipantStream {
-    fn session_id(&self) -> &str {
-        self.participant.session_id()
-    }
-
-    async fn send_input(&mut self, data: TransportData) -> CoreResult<()> {
-        if self.closed {
-            return Err(remotemedia_core::Error::Execution(format!(
-                "telephony participant stream for session {} is closed",
-                self.session_id()
-            )));
-        }
-        self.participant.send(data).await
-    }
-
-    async fn recv_output(&mut self) -> CoreResult<Option<TransportData>> {
-        self.outputs.recv_output().await
-    }
-
-    async fn close(&mut self) -> CoreResult<()> {
-        if self.closed {
-            return Ok(());
-        }
-        self.closed = true;
-        Ok(())
-    }
-
-    fn is_active(&self) -> bool {
-        !self.closed
-    }
 }
 
 /// Accepted inbound SIP call attached to a pipeline stream session.
@@ -200,13 +161,20 @@ impl TelephonyTransport {
         &self.sessions
     }
 
-    fn shared_session_key(&self) -> String {
-        self.config
-            .shared_session_key
-            .as_deref()
-            .filter(|key| !key.is_empty())
-            .unwrap_or("default")
-            .to_string()
+    fn is_live(&self, call_id: &str) -> Result<bool> {
+        Ok(self
+            .sessions
+            .get(call_id)?
+            .is_some_and(|session| !session.state.is_over()))
+    }
+
+    /// The engine session a call joins: its own, unless the configuration
+    /// names a shared one.
+    fn session_scope(&self) -> SessionScope {
+        match self.config.shared_session_key.as_deref() {
+            Some(key) if !key.is_empty() => SessionScope::Shared(key.to_string()),
+            _ => SessionScope::Private,
+        }
     }
 
     /// Return a metrics snapshot.
@@ -310,7 +278,7 @@ impl TelephonyTransport {
             SipMethod::Invite => self.handle_invite(&request).map(Some),
             SipMethod::Bye | SipMethod::Cancel => {
                 if let Some(call_id) = request.call_id() {
-                    if self.sessions.get(call_id)?.is_some() {
+                    if self.is_live(call_id)? {
                         self.sessions
                             .transition(call_id, CallSessionState::Terminating)?;
                         self.sessions
@@ -497,13 +465,14 @@ impl TelephonyTransport {
             .ok_or_else(|| Error::Sip("INVITE missing Call-ID".to_string()))?
             .to_string();
 
-        if self.sessions.get(&call_id)?.is_none()
-            && self.sessions.len()? >= self.config.max_active_calls as usize
+        if !self.is_live(&call_id)?
+            && self.sessions.active_len()? >= self.config.max_active_calls as usize
         {
-            return Ok(InboundInvitePreparation::Rejected(SipTransactionResponse {
-                status_code: 486,
-                bytes: build_response(request, 486, "Busy Here", "", None).into_bytes(),
-            }));
+            // 503, not 486: the carrier then tries the next server instead
+            // of telling the caller the line is busy.
+            return Ok(InboundInvitePreparation::Rejected(service_unavailable(
+                request,
+            )));
         }
 
         let offer = match parse_audio_offer(&request.body) {
@@ -534,7 +503,15 @@ impl TelephonyTransport {
             }
         };
 
-        let rtp_port = self.rtp_ports.allocate()?;
+        let rtp_port = match self.rtp_ports.allocate() {
+            Ok(rtp_port) => rtp_port,
+            Err(error) => {
+                warn!("call {call_id} refused: {error}");
+                return Ok(InboundInvitePreparation::Rejected(service_unavailable(
+                    request,
+                )));
+            }
+        };
         let local_rtp_addr = rtp_port.socket_addr();
         let remote_ip = offer.connection_address.parse::<IpAddr>().map_err(|e| {
             Error::Sdp(format!(
@@ -581,7 +558,7 @@ impl TelephonyTransport {
         let leg_id = format!("{call_id}:caller");
         session.legs.push(leg_id.clone());
         session.transition_to(CallSessionState::Active)?;
-        if self.sessions.get(&call_id)?.is_none() {
+        if !self.is_live(&call_id)? {
             self.sessions.insert(session)?;
             if let Ok(mut metrics) = self.metrics.lock() {
                 metrics.record_call_started();
@@ -677,10 +654,6 @@ impl TelephonyTransport {
         leg_id: &str,
         role: ParticipantRole,
     ) -> remotemedia_core::Result<(Box<dyn StreamSession>, remotemedia_types::CopyContext)> {
-        let shared = self
-            .executor
-            .get_or_create_shared_session(self.shared_session_key(), manifest)
-            .await?;
         let participant = Participant::new(leg_id.to_string(), role.as_participant_role())
             .with_track_id(leg_id.to_string())
             .with_modality(participant::modality::AUDIO)
@@ -691,15 +664,9 @@ impl TelephonyTransport {
                 format!("{role:?}").to_lowercase(),
             );
 
-        let copies = shared.transport_copy_context().await;
-        Ok((
-            Box::new(TelephonyParticipantStream {
-                participant: shared.participant_handle(participant),
-                outputs: shared.subscribe_outputs(),
-                closed: false,
-            }),
-            copies,
-        ))
+        let opened =
+            call_stream::open(&self.executor, &self.session_scope(), manifest, participant).await?;
+        Ok((opened.stream, opened.copies))
     }
 
     /// Gracefully terminate all tracked call sessions.
@@ -742,6 +709,13 @@ impl PipelineTransport for TelephonyTransport {
     ) -> remotemedia_core::Result<Box<dyn StreamSession>> {
         let session = self.executor.create_session(manifest).await?;
         Ok(Box::new(session))
+    }
+}
+
+fn service_unavailable(request: &SipRequest) -> SipTransactionResponse {
+    SipTransactionResponse {
+        status_code: 503,
+        bytes: build_response(request, 503, "Service Unavailable", "", None).into_bytes(),
     }
 }
 
@@ -1343,6 +1317,7 @@ Content-Length: 0\r\n\r\n",
             advertised_media_address: Some("127.0.0.1".into()),
             rtp_port_start: 20_100,
             rtp_port_end: 20_110,
+            shared_session_key: Some("conference".into()),
             ..TelephonyTransportConfig::default()
         };
         let transport = TelephonyTransport::new(config, executor).unwrap();
@@ -1422,6 +1397,84 @@ a=ptime:20\r\n",
         first.stream.close().await.unwrap();
         assert!(second.stream.is_active());
         second.stream.close().await.unwrap();
+    }
+
+    fn invite(call_id: &str) -> Vec<u8> {
+        format!(
+            "INVITE sip:bot@example.com SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-{call_id}\r\n\
+             From: <sip:a@example.com>;tag=1\r\n\
+             To: <sip:bot@example.com>\r\n\
+             Call-ID: {call_id}\r\n\
+             CSeq: 1 INVITE\r\n\
+             Content-Type: application/sdp\r\n\r\n\
+             v=0\r\no=a 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+             m=audio 49170 RTP/AVP 0\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn calls_get_a_session_of_their_own_by_default() {
+        let executor = Arc::new(PipelineExecutor::new().unwrap());
+        let config = TelephonyTransportConfig {
+            rtp_port_start: 20_120,
+            rtp_port_end: 20_130,
+            ..TelephonyTransportConfig::default()
+        };
+        let transport = TelephonyTransport::new(config, Arc::clone(&executor)).unwrap();
+        let mut first = transport
+            .accept_inbound_call(&invite("private-1"), passthrough_manifest())
+            .await
+            .unwrap();
+        let second = transport
+            .accept_inbound_call(&invite("private-2"), passthrough_manifest())
+            .await
+            .unwrap();
+        assert_ne!(first.stream.session_id(), second.stream.session_id());
+
+        // The session ends with its call, also when the call never ran.
+        let sessions = [first.stream.session_id(), second.stream.session_id()].map(String::from);
+        assert!(sessions
+            .iter()
+            .all(|id| executor.control_bus().get(id).is_some()));
+        first.stream.close().await.unwrap();
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sessions
+                .iter()
+                .any(|id| executor.control_bus().get(id).is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both sessions end");
+    }
+
+    #[test]
+    fn a_full_server_says_503_and_ended_calls_free_their_place() {
+        let executor = Arc::new(PipelineExecutor::new().unwrap());
+        let config = TelephonyTransportConfig {
+            max_active_calls: 1,
+            ..TelephonyTransportConfig::default()
+        };
+        let transport = TelephonyTransport::new(config, executor).unwrap();
+        let status = |datagram: &[u8]| {
+            transport
+                .handle_sip_datagram(datagram)
+                .unwrap()
+                .unwrap()
+                .status_code
+        };
+        for round in 0..3 {
+            assert_eq!(status(&invite(&format!("call-{round}"))), 200);
+            assert_eq!(status(&invite("one-too-many")), 503);
+            let bye = String::from_utf8(invite(&format!("call-{round}")))
+                .unwrap()
+                .replace("INVITE", "BYE");
+            assert_eq!(status(bye.as_bytes()), 200);
+        }
     }
 
     #[tokio::test]
