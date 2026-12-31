@@ -16,9 +16,10 @@ use tokio_stream::wrappers::TcpListenerStream;
 
 use crate::config::WebRtcTransportConfig;
 use crate::generated::webrtc::{
-    signaling_request::Request, web_rtc_signaling_client::WebRtcSignalingClient,
-    web_rtc_signaling_server::WebRtcSignalingServer, AnnounceRequest, GetPeersRequest,
-    OfferRequest, SignalingRequest,
+    signaling_request::Request, signaling_response::Response,
+    web_rtc_signaling_client::WebRtcSignalingClient,
+    web_rtc_signaling_server::WebRtcSignalingServer, AnnounceRequest, AnswerRequest,
+    GetPeersRequest, HealthCheckRequest, OfferRequest, SignalingRequest, SignalingResponse,
 };
 use crate::signaling::grpc::WebRtcSignalingService;
 
@@ -29,7 +30,6 @@ const REFUSED: &str = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
 const REFUSALS: usize = 20;
 
 /// What a browser offers for a data channel. No client is behind it.
-#[cfg(feature = "ws-signaling")]
 const OFFER: &str = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
                      m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n\
                      a=ice-ufrag:absent\r\na=ice-pwd:absentabsentabsentabsent\r\n\
@@ -404,5 +404,135 @@ async fn offers_refused_over_grpc_leave_nothing_running() {
     let before = tasks_at_rest().await;
     refused(REFUSALS).await;
     returns_to(before).await;
+    server.abort();
+}
+
+/// What the server reports of the offers it holds.
+async fn pending_offers(client: &GrpcClient) -> u64 {
+    let mut client = client.clone();
+    let health = client.health_check(HealthCheckRequest::default());
+    let metrics = health.await.unwrap().into_inner().metrics;
+    let metrics: serde_json::Value = serde_json::from_str(&metrics).unwrap();
+    metrics["pending_offers"].as_u64().unwrap()
+}
+
+/// A peer on its own signalling stream.
+struct GrpcPeer {
+    requests: tokio::sync::mpsc::Sender<SignalingRequest>,
+    replies: tonic::Streaming<SignalingResponse>,
+}
+
+impl GrpcPeer {
+    async fn announced(client: &GrpcClient, id: &str) -> Self {
+        let (requests, rx) = tokio::sync::mpsc::channel(8);
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let announce = SignalingRequest {
+            request_id: "request".into(),
+            request: Some(Request::Announce(AnnounceRequest {
+                peer_id: id.into(),
+                ..Default::default()
+            })),
+        };
+        requests.send(announce).await.unwrap();
+        let replies = client.clone().signal(stream).await.unwrap().into_inner();
+        let mut peer = Self { requests, replies };
+        peer.acknowledged().await;
+        peer
+    }
+
+    async fn ask(&self, request: Request) {
+        let request = SignalingRequest {
+            request_id: "request".into(),
+            request: Some(request),
+        };
+        self.requests.send(request).await.unwrap();
+    }
+
+    async fn offer(&self, to: &str, sdp: &str) {
+        self.ask(Request::Offer(OfferRequest {
+            to_peer_id: to.into(),
+            sdp: sdp.into(),
+            r#type: "offer".into(),
+        }))
+        .await;
+    }
+
+    async fn acknowledged(&mut self) {
+        let acknowledged = async {
+            loop {
+                let reply = self.replies.message().await.unwrap().unwrap();
+                if let Some(Response::Ack(_)) = reply.response {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), acknowledged)
+            .await
+            .expect("the request is acknowledged");
+    }
+
+    /// A refusal is the last a client reads on its stream.
+    async fn refused(mut self) {
+        let refused = async { while self.replies.message().await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(10), refused)
+            .await
+            .expect("the request is refused");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_over_grpc_is_held_no_longer_than_it_can_be_answered() {
+    let (client, server) = grpc_server().await;
+    let mut guest = GrpcPeer::announced(&client, "guest").await;
+    guest.offer("remotemedia-server", OFFER).await;
+    guest.acknowledged().await;
+    assert_eq!(pending_offers(&client).await, 0, "answered by the server");
+    guest.offer("remotemedia-server", REFUSED).await;
+    guest.refused().await;
+    assert_eq!(pending_offers(&client).await, 0, "refused by the server");
+
+    let nobody = GrpcPeer::announced(&client, "lost").await;
+    nobody.offer("nobody", OFFER).await;
+    nobody.refused().await;
+    assert_eq!(pending_offers(&client).await, 0, "offered to nobody");
+
+    let mut alice = GrpcPeer::announced(&client, "alice").await;
+    let mut bob = GrpcPeer::announced(&client, "bob").await;
+    alice.offer("bob", OFFER).await;
+    alice.acknowledged().await;
+    assert_eq!(pending_offers(&client).await, 1, "bob has yet to answer");
+    // Offers are told apart by the second.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    alice.offer("bob", OFFER).await;
+    alice.acknowledged().await;
+    assert_eq!(pending_offers(&client).await, 1, "replaced by a later one");
+    bob.ask(Request::Answer(AnswerRequest {
+        to_peer_id: "alice".into(),
+        sdp: "v=0".into(),
+        r#type: "answer".into(),
+    }))
+    .await;
+    bob.acknowledged().await;
+    assert_eq!(pending_offers(&client).await, 0, "answered by bob");
+
+    // Either side can go without an answer.
+    for alice_goes in [true, false] {
+        alice.offer("bob", OFFER).await;
+        alice.acknowledged().await;
+        assert_eq!(pending_offers(&client).await, 1);
+        let gone = if alice_goes { &mut alice } else { &mut bob };
+        let id = if alice_goes { "alice" } else { "bob" };
+        // Dropping the stream ends it.
+        let (closed, _) = tokio::sync::mpsc::channel(1);
+        gone.requests = closed;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pending_offers(&client).await != 0 {
+            assert!(Instant::now() < deadline, "{id} left, its offer did not");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if alice_goes {
+            alice = GrpcPeer::announced(&client, "alice").await;
+        }
+    }
     server.abort();
 }
