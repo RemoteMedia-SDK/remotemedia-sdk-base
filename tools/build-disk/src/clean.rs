@@ -423,7 +423,7 @@ fn remove(dir: &BuildDir, idle: Duration) -> Result<(), String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         doomed.set_file_name(format!("{TRASH}{}-{name}", std::process::id()));
         // Windows refuses to rename a directory while any file in it is open,
-        // ours included. That is how a program running from it is noticed there.
+        // ours included.
         #[cfg(windows)]
         drop(locks);
         fs::rename(path, &doomed).map_err(|e| format!("in use, or not permitted: {e}"))?;
@@ -486,8 +486,39 @@ fn open_in_process(dir: &Path) -> Option<String> {
     }
     None
 }
-/// Windows finds out when it renames the directory, in [`remove`].
-#[cfg(not(target_os = "linux"))]
+/// Windows has no list of open files to look through, but it refuses to open a
+/// file for one user alone while any program has it open or runs it.
+#[cfg(windows)]
+fn open_in_process(dir: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                todo.push(path);
+            } else if meta.is_file() && !LOCKS.iter().any(|l| entry.file_name() == *l) {
+                // Asking to write is what notices a running program. It changes
+                // nothing, and a read-only file does not allow it.
+                let alone = OpenOptions::new()
+                    .read(true)
+                    .write(!meta.permissions().readonly())
+                    .share_mode(0)
+                    .open(&path);
+                match alone {
+                    Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => {
+                        return Some(format!("a program that has {} open", shown(&path)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+#[cfg(not(any(target_os = "linux", windows)))]
 fn open_in_process(_: &Path) -> Option<String> {
     None
 }

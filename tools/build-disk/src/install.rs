@@ -72,6 +72,11 @@ pub fn add_profile(path: &Path, text: &str) -> io::Result<ConfigChange> {
                 Item::Table(t)
             });
         }
+        // A table that gets its header now goes to the end of the file, not
+        // above the user's own comments.
+        if let Some(table) = at.as_table_mut().filter(|t| t.is_implicit()) {
+            table.set_position(isize::MAX);
+        }
         let table = at
             .as_table_like_mut()
             .ok_or_else(|| other(format!("{}: {keys:?} is not a table", path.display())))?;

@@ -93,12 +93,12 @@ fn removes_old_output_and_keeps_sources_recent_output_and_neighbours() {
 #[test]
 fn a_plan_changes_nothing_and_says_what_would_go() {
     let (_guard, root) = root();
-    let old = project(&root.join("old"), "debug", 500, 20);
+    let old = project(&root.join("old"), "debug", 2000, 20);
     let plan = planned(&root, &limits());
     assert!(old.join("deps/lib.rlib").exists());
     let text = plan.to_string();
     assert!(
-        text.contains("remove     1 MB") && text.contains("unused for 20 days"),
+        text.contains("remove     2 MB") && text.contains("unused for 20 days"),
         "{text}"
     );
     assert_eq!(carry_out(&plan, &limits()).freed(), plan.frees());
@@ -287,34 +287,79 @@ mod unix {
         let freed = run(&root, &limits()).freed();
         assert!((1_000_000..1_100_000).contains(&freed), "{freed}");
     }
+}
 
-    #[cfg(target_os = "linux")]
+/// Not a test: what the copy of this program below runs.
+#[test]
+#[ignore = "started by leaves_a_program_running_from_it_alone"]
+fn sleeper() {
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn leaves_a_program_running_from_it_alone() {
+    let (_guard, root) = root();
+    let dir = project(&root.join("p"), "debug", 500, 20);
+    let program = dir.join(format!("server{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let then = fs::FileTimes::new().set_modified(SystemTime::now() - 20 * DAY);
+    let file = File::options().write(true).open(&program).unwrap();
+    file.set_times(then).unwrap();
+    drop(file);
+    let mut server = std::process::Command::new(&program)
+        .args(["--exact", "sleeper", "--ignored"])
+        .spawn()
+        .unwrap();
+    // Running it read it, so only the total limit still asks for its removal.
+    let nothing = Limits {
+        max_bytes: 0,
+        ..limits()
+    };
+    let report = run(&root, &nothing);
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(report.kept[0].1.starts_with("in use"), "{report}");
+    assert!(program.exists() && dir.join("deps/lib.rlib").exists());
+    assert_eq!(run(&root, &nothing).removed.len(), 1);
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
     #[test]
-    fn leaves_a_program_running_from_it_alone() {
+    fn never_follows_a_junction_out_of_the_folder() {
+        let (_guard, root) = root();
+        let (_other_guard, outside) = super::root();
+        let kept = project(&outside.join("p"), "debug", 500, 20);
+        fs::create_dir_all(root.join("b/target")).unwrap();
+        fs::write(root.join("b/target/CACHEDIR.TAG"), TAG).unwrap();
+        for (link, to) in [
+            (root.join("linked"), outside.join("p")),
+            (root.join("b/target/debug"), kept.clone()),
+        ] {
+            let plain = |p: &Path| build_disk::shown(p).replace('/', "\\");
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &plain(&link), &plain(&to)])
+                .status()
+                .unwrap();
+            assert!(made.success() && link.join("..").exists() && link.is_dir());
+        }
+        let report = run(&root, &limits());
+        assert_eq!(report.removed.len(), 0, "{report}");
+        assert!(kept.join("deps/lib.rlib").exists());
+    }
+
+    #[test]
+    fn leaves_a_folder_with_an_open_file_whole() {
         let (_guard, root) = root();
         let dir = project(&root.join("p"), "debug", 500, 20);
-        fs::copy("/bin/sleep", dir.join("server")).unwrap();
-        let then = fs::FileTimes::new().set_modified(SystemTime::now() - 20 * DAY);
-        let file = File::options()
-            .write(true)
-            .open(dir.join("server"))
-            .unwrap();
-        file.set_times(then).unwrap();
-        drop(file);
-        let mut server = std::process::Command::new(dir.join("server"))
-            .arg("60")
-            .spawn()
-            .unwrap();
-        // Running it read it, so only the total limit still asks for its removal.
-        let nothing = Limits {
-            max_bytes: 0,
-            ..limits()
-        };
-        let report = run(&root, &nothing);
-        assert!(report.kept[0].1.starts_with("in use by"), "{report}");
-        server.kill().unwrap();
-        server.wait().unwrap();
-        assert!(dir.join("server").exists());
-        assert_eq!(run(&root, &nothing).removed.len(), 1);
+        let open = File::open(dir.join("deps/lib.rlib")).unwrap();
+        let report = run(&root, &limits());
+        assert!(report.kept[0].1.starts_with("in use"), "{report}");
+        assert!(dir.join("deps/lib.rlib").exists() && dir.join(".cargo-lock").exists());
+        drop(open);
+        assert_eq!(run(&root, &limits()).removed.len(), 1);
     }
 }

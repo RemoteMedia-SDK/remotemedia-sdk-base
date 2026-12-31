@@ -29,8 +29,7 @@ fn keeps_comments_and_existing_values() {
     let change = add_profile(Path::new("c"), MINE).unwrap();
     assert_eq!(change.added, ["profile.dev.debug = \"line-tables-only\""]);
     assert_eq!(change.left.len(), 1);
-    assert!(change.text.contains("# my settings"));
-    assert!(change.text.contains("debug = false # third-party"));
+    assert!(change.text.starts_with(MINE), "{}", change.text);
 
     let theirs = "[profile.dev]\ndebug = 2\n";
     let change = add_profile(Path::new("c"), theirs).unwrap();
