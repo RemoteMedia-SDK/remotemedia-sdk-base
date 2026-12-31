@@ -11,6 +11,8 @@ pub mod scanner;
 mod client_connection;
 #[cfg(any(feature = "grpc-signaling", feature = "ws-signaling"))]
 mod data_channel_ingress;
+#[cfg(any(feature = "grpc-signaling", feature = "ws-signaling"))]
+mod data_outlet;
 
 #[cfg(any(feature = "grpc-signaling", feature = "ws-signaling"))]
 mod media_ready;
