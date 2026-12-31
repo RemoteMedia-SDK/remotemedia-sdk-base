@@ -1207,6 +1207,25 @@ impl PeerConnection {
     }
 }
 
+/// A peer can be given up anywhere between its creation and its answer, for
+/// example when its offer is refused. Dropping an `RTCPeerConnection` does not
+/// close it: the tasks of its interceptors run on, and keep what they hold.
+impl Drop for PeerConnection {
+    fn drop(&mut self) {
+        let rtc = Arc::clone(&self.peer_connection);
+        if rtc.connection_state() == RTCPeerConnectionState::Closed {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(e) = rtc.close().await {
+                    warn!("Error closing a dropped peer connection: {}", e);
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
