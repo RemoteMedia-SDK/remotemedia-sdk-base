@@ -411,9 +411,11 @@ impl CallMedia {
         let mut flush_requests = self.flush_requests.take();
         let mut session_flushes = self.session_flushes.take();
         let mut updates = self.updates.take();
+        // Media is due from the answer, told by an update if there are any.
+        let due_since = updates.is_none().then(Instant::now);
         let max_queued = self.max_queued;
         let socket = Arc::clone(&self.rtp_socket);
-        let mut running = RunningCall::new(self);
+        let mut running = RunningCall::new(self, due_since);
         let mut buf = vec![0u8; MAX_DATAGRAM];
 
         let mut pace = tokio::time::interval(running.media.frame_duration);
@@ -533,7 +535,7 @@ struct RunningCall {
 }
 
 impl RunningCall {
-    fn new(media: CallMedia) -> Self {
+    fn new(media: CallMedia, due_since: Option<Instant>) -> Self {
         let now = Instant::now();
         // `0.0.0.0` or port 0: the caller has not said where yet.
         let remote = Some(media.remote_rtp_addr)
@@ -547,8 +549,7 @@ impl RunningCall {
             ticks: 0,
             heard: now,
             waiting_since: None,
-            // Told by an update when the call is answered, if there are any.
-            due_since: media.updates.is_none().then_some(now),
+            due_since,
             media,
         }
     }
@@ -683,15 +684,16 @@ impl RunningCall {
     /// Take a received datagram, and what else is waiting, so the socket does
     /// not back up.
     async fn receive(&mut self, buf: &mut Vec<u8>, len: usize, source: SocketAddr) {
-        let (mut len, mut source) = (len, source);
-        for _ in 0..RECEIVE_BATCH {
+        let mut next = Some((len, source));
+        let mut taken = 0;
+        while let Some((len, source)) = next {
             let mut datagram = std::mem::replace(buf, vec![0; MAX_DATAGRAM]);
             datagram.truncate(len);
             self.receive_datagram(datagram, source);
-            match self.media.rtp_socket.try_recv_from(buf) {
-                Ok((next_len, next_source)) => (len, source) = (next_len, next_source),
-                Err(_) => break,
-            }
+            taken += 1;
+            next = (taken < RECEIVE_BATCH)
+                .then(|| self.media.rtp_socket.try_recv_from(buf).ok())
+                .flatten();
         }
         self.feed_pipeline().await;
     }

@@ -1,6 +1,6 @@
 //! Configuration for the SIP/RTP telephony transport.
 
-use crate::{Error, Result};
+use crate::{Error, Result, SessionScope};
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, ToSocketAddrs};
 
@@ -225,6 +225,15 @@ impl Default for TelephonyTransportConfig {
 }
 
 impl TelephonyTransportConfig {
+    /// The engine session of a call: its own, unless the configuration names
+    /// one for all calls.
+    pub fn session_scope(&self) -> SessionScope {
+        match self.shared_session_key.as_deref() {
+            Some(key) if !key.is_empty() => SessionScope::Shared(key.to_string()),
+            _ => SessionScope::Private,
+        }
+    }
+
     /// Build a config using a generic transport server bind address.
     pub fn from_bind_address(address: impl Into<String>) -> Self {
         Self {

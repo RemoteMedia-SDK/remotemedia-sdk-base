@@ -288,6 +288,25 @@ impl SipServer {
         self.inner.calls.lock().await.recv().await
     }
 
+    /// Answer every call with this pipeline, in the session the
+    /// configuration names, until [`Self::shutdown`].
+    pub async fn answer_all(&self, manifest: Arc<Manifest>) {
+        while let Some(incoming) = self.next_call().await {
+            let options = AcceptOptions {
+                session: self.inner.config.session_scope(),
+                ..AcceptOptions::new(Arc::clone(&manifest))
+            };
+            tokio::spawn(async move {
+                let sip_call_id = incoming.info().sip_call_id.clone();
+                match incoming.accept(options).await {
+                    Ok(mut call) => while call.next_event().await.is_some() {},
+                    Err(Error::CallCancelled) => {}
+                    Err(error) => warn!("call {sip_call_id} could not be answered: {error}"),
+                }
+            });
+        }
+    }
+
     /// Refuse new calls with `503`, and answer OPTIONS with it, so that
     /// carriers go elsewhere. Running calls go on.
     pub fn set_draining(&self, draining: bool) {

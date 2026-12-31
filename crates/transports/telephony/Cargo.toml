@@ -29,6 +29,7 @@ uuid = { workspace = true }
 opus = { git = "https://github.com/DCNick3/opus-rs.git", branch = "unsafe-libopus", default-features = false, features = ["unsafe-libopus-backend"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
 tokio-test = { workspace = true }
 
 [features]

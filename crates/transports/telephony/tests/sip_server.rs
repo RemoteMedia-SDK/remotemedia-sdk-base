@@ -347,6 +347,45 @@ async fn hanging_up_repeats_the_bye_until_it_is_answered() {
 }
 
 #[tokio::test]
+async fn an_answer_nobody_acknowledges_is_given_up() {
+    let config = TelephonyTransportConfig {
+        media_timeout_ms: 500,
+        ..config()
+    };
+    let server = server(config).await;
+    let mut phone = Phone::new(&server, "no-ack").await;
+    phone.invite().await;
+    phone.expect("SIP/2.0 100").await;
+    let mut call = accept(&server, AcceptOptions::new(echo())).await;
+    let answer = phone.expect("SIP/2.0 200").await;
+    phone.take_answer(&answer);
+    let started = Instant::now();
+    // 500 ms, doubling to 4 s: repeated ten times in 32 s.
+    let mut repeats = 0;
+    let bye = loop {
+        let mut buf = [0; 4096];
+        let (len, _) = timeout(6 * SECOND, phone.sip.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let message = String::from_utf8(buf[..len].to_vec()).unwrap();
+        if message != answer {
+            break message;
+        }
+        repeats += 1;
+    };
+    assert!(bye.starts_with("BYE"), "{bye}");
+    assert_eq!(repeats, 10);
+    assert!(started.elapsed() >= 32 * SECOND);
+    let report = end_of(&mut call).await;
+    assert_eq!(report.cause, EndCause::NoAck);
+    assert_eq!(
+        (report.answered_at, report.duration),
+        (None, Duration::ZERO)
+    );
+}
+
+#[tokio::test]
 async fn a_cancelled_call_is_not_answered() {
     let server = server(config()).await;
     let phone = Phone::new(&server, "cancel").await;
@@ -538,6 +577,46 @@ async fn two_callers_hear_only_themselves() {
     assert_eq!(count(&heard_one, other[0]), 0);
     assert!(count(&heard_two, other[0]) >= 45);
     assert_eq!(count(&heard_two, own[0]), 0);
+}
+
+/// 47 minutes of a call at the speed of the machine: the sequence numbers
+/// wrap twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_call_keeps_its_audio() {
+    const PACKETS: u64 = 140_000;
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "long").await;
+    let nothing = Arc::new(Manifest {
+        version: "v1".into(),
+        ..Default::default()
+    });
+    let call = phone.call(&server, AcceptOptions::new(nothing)).await;
+    let handle = call.handle();
+    for sent in 1..=PACKETS {
+        let packet = phone
+            .packetizer
+            .packetize_audio_datagram(&[0.25; 160])
+            .unwrap();
+        phone
+            .rtp
+            .send_to(&packet, phone.media.unwrap())
+            .await
+            .unwrap();
+        // Never more under way than the socket holds.
+        while sent - handle.stats().packets_in > 50 {
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+    }
+    tokio::time::sleep(SECOND).await;
+    let stats = handle.stats();
+    assert_eq!(
+        (stats.lost, stats.late, stats.duplicates, stats.restarts),
+        (0, 0, 0, 0),
+        "{stats:?}"
+    );
+    assert_eq!(stats.packets_in, PACKETS);
+    let audio = Duration::from_millis(20) * PACKETS as u32;
+    assert_eq!(stats.caller_audio, audio);
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! Telephony transport implementation.
 
 use crate::access::AccessControl;
-use crate::call_stream::{self, SessionFlushes, SessionScope};
+use crate::call_stream::{self, SessionFlushes};
 use crate::codec::CodecMap;
 use crate::rtp::{RtpPortAllocator, RtpPortLease};
 use crate::sdp::NegotiatedAudio;
@@ -141,15 +141,6 @@ impl TelephonyTransport {
             .sessions
             .get(call_id)?
             .is_some_and(|session| !session.state.is_over()))
-    }
-
-    /// The engine session a call joins: its own, unless the configuration
-    /// names a shared one.
-    fn session_scope(&self) -> SessionScope {
-        match self.config.shared_session_key.as_deref() {
-            Some(key) if !key.is_empty() => SessionScope::Shared(key.to_string()),
-            _ => SessionScope::Private,
-        }
     }
 
     /// Return a metrics snapshot.
@@ -502,8 +493,13 @@ impl TelephonyTransport {
                 format!("{role:?}").to_lowercase(),
             );
 
-        let opened =
-            call_stream::open(&self.executor, &self.session_scope(), manifest, participant).await?;
+        let opened = call_stream::open(
+            &self.executor,
+            &self.config.session_scope(),
+            manifest,
+            participant,
+        )
+        .await?;
         Ok((opened.stream, opened.copies))
     }
 
