@@ -30,6 +30,10 @@ pub enum Error {
     #[error("session error: {0}")]
     Session(String),
 
+    /// The caller gave up before the call was answered.
+    #[error("the caller cancelled the call")]
+    CallCancelled,
+
     /// Pipeline integration failed.
     #[error("pipeline error: {0}")]
     Pipeline(String),

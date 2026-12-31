@@ -1,0 +1,586 @@
+//! `SipServer` against a phone that behaves as the network makes it: repeats,
+//! losses, changes of mind.
+
+use remotemedia_core::manifest::{Manifest, NodeManifest};
+use remotemedia_core::transport::PipelineExecutor;
+use remotemedia_telephony::rtp::{RtpOutboundMediaSession, RtpPacket};
+use remotemedia_telephony::*;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::time::{timeout, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// Says back what it hears.
+fn echo() -> Arc<Manifest> {
+    let node = NodeManifest {
+        id: "echo".into(),
+        node_type: "PassThrough".into(),
+        ..Default::default()
+    };
+    Arc::new(Manifest {
+        version: "v1".into(),
+        nodes: vec![node],
+        ..Default::default()
+    })
+}
+
+fn config() -> TelephonyTransportConfig {
+    // Tests run at the same time: ports of their own.
+    static NEXT: AtomicU16 = AtomicU16::new(21_000);
+    let start = NEXT.fetch_add(40, Ordering::Relaxed);
+    TelephonyTransportConfig {
+        sip_bind_address: "127.0.0.1:0".into(),
+        allowed_peers: vec!["127.0.0.0/8".into()],
+        rtp_port_start: start,
+        rtp_port_end: start + 38,
+        ..Default::default()
+    }
+}
+
+async fn server(config: TelephonyTransportConfig) -> SipServer {
+    let executor = Arc::new(PipelineExecutor::new().unwrap());
+    SipServer::bind(config, executor).await.unwrap()
+}
+
+struct Phone {
+    sip: UdpSocket,
+    rtp: UdpSocket,
+    server: SocketAddr,
+    call_id: String,
+    cseq: u32,
+    to_tag: String,
+    media: Option<SocketAddr>,
+    packetizer: RtpOutboundMediaSession,
+}
+
+impl Phone {
+    async fn new(server: &SipServer, call_id: &str) -> Self {
+        Self {
+            sip: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            rtp: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            server: server.local_addr(),
+            call_id: call_id.into(),
+            cseq: 1,
+            to_tag: String::new(),
+            media: None,
+            packetizer: RtpOutboundMediaSession::new(AudioCodec::Pcmu, 0, 7, 65_500, 0, 20)
+                .unwrap(),
+        }
+    }
+
+    fn sdp(&self, direction: &str) -> String {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+             m=audio {} RTP/AVP 0 8 96\r\na=rtpmap:96 telephone-event/8000\r\na={direction}\r\n",
+            self.rtp.local_addr().unwrap().port()
+        )
+    }
+
+    fn message(&self, method: &str, cseq: u32, extra: &str, body: &str) -> String {
+        let me = self.sip.local_addr().unwrap();
+        let tag = if self.to_tag.is_empty() {
+            String::new()
+        } else {
+            format!(";tag={}", self.to_tag)
+        };
+        // An ACK of a refusal and a CANCEL share the INVITE's branch.
+        let branch = match method {
+            "INVITE" | "CANCEL" => format!("INVITE{cseq}"),
+            "ACK" if extra == "refused" => format!("INVITE{cseq}"),
+            _ => format!("{method}{cseq}"),
+        };
+        let extra = if extra == "refused" { "" } else { extra };
+        format!(
+            "{method} sip:+15550100@127.0.0.1 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {me};branch=z9hG4bK{}{branch};rport\r\n\
+             From: \"A\" <sip:+15550199@127.0.0.1>;tag=phone\r\n\
+             To: <sip:+15550100@127.0.0.1>{tag}\r\n\
+             Call-ID: {}\r\nCSeq: {cseq} {method}\r\nContact: <sip:a@{me}>\r\n\
+             {extra}Content-Length: {}\r\n\r\n{body}",
+            self.call_id,
+            self.call_id,
+            body.len(),
+        )
+    }
+
+    async fn send(&self, message: &str) {
+        self.sip
+            .send_to(message.as_bytes(), self.server)
+            .await
+            .unwrap();
+    }
+
+    async fn invite(&self) {
+        self.send(&self.message("INVITE", 1, "", &self.sdp("sendrecv")))
+            .await;
+    }
+
+    async fn receive(&self) -> String {
+        let mut buf = [0; 4096];
+        let (len, _) = timeout(3 * SECOND, self.sip.recv_from(&mut buf))
+            .await
+            .expect("a SIP message")
+            .unwrap();
+        String::from_utf8(buf[..len].to_vec()).unwrap()
+    }
+
+    async fn expect(&self, start: &str) -> String {
+        let message = self.receive().await;
+        assert!(message.starts_with(start), "wanted {start}, got {message}");
+        message
+    }
+
+    async fn silent_for(&self, time: Duration) {
+        let mut buf = [0; 4096];
+        if let Ok(Ok((len, _))) = timeout(time, self.sip.recv_from(&mut buf)).await {
+            panic!("unexpected {}", String::from_utf8_lossy(&buf[..len]));
+        }
+    }
+
+    /// Read the 200 of the call.
+    fn take_answer(&mut self, answer: &str) {
+        self.to_tag = header(answer, "To").split("tag=").nth(1).unwrap().into();
+        let port = answer
+            .split("m=audio ")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap();
+        self.media = Some(format!("127.0.0.1:{port}").parse().unwrap());
+    }
+
+    async fn ack(&self, cseq: u32) {
+        self.send(&self.message("ACK", cseq, "", "")).await;
+    }
+
+    /// Dial and get through; `accept` runs the host's side.
+    async fn call(&mut self, server: &SipServer, options: AcceptOptions) -> ActiveCall {
+        self.invite().await;
+        self.expect("SIP/2.0 100").await;
+        let mut call = accept(server, options).await;
+        let answer = self.expect("SIP/2.0 200").await;
+        self.take_answer(&answer);
+        self.ack(1).await;
+        assert!(matches!(
+            call.next_event().await,
+            Some(CallEvent::Answered { .. })
+        ));
+        call
+    }
+
+    async fn speak(&mut self, level: f32, frames: usize) {
+        let mut pace = tokio::time::interval(Duration::from_millis(20));
+        for _ in 0..frames {
+            pace.tick().await;
+            let packet = self
+                .packetizer
+                .packetize_audio_datagram(&[level; 160])
+                .unwrap();
+            self.rtp
+                .send_to(&packet, self.media.unwrap())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// RTP that arrives within `time`.
+    async fn hear(&self, time: Duration) -> Vec<RtpPacket> {
+        let until = Instant::now() + time;
+        let mut buf = [0; 1500];
+        let mut heard = Vec::new();
+        while let Ok(Ok((len, _))) =
+            tokio::time::timeout_at(until, self.rtp.recv_from(&mut buf)).await
+        {
+            heard.push(RtpPacket::parse(&buf[..len]).unwrap());
+        }
+        heard
+    }
+}
+
+fn header<'a>(message: &'a str, name: &str) -> &'a str {
+    message
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+        .unwrap_or_else(|| panic!("{name} in {message}"))
+}
+
+async fn accept(server: &SipServer, options: AcceptOptions) -> ActiveCall {
+    let incoming = timeout(SECOND, server.next_call()).await.unwrap().unwrap();
+    incoming.accept(options).await.unwrap()
+}
+
+async fn end_of(call: &mut ActiveCall) -> CallReport {
+    loop {
+        match timeout(5 * SECOND, call.next_event()).await.unwrap() {
+            Some(CallEvent::Ended(report)) => {
+                assert_eq!(call.next_event().await, None);
+                return report;
+            }
+            Some(_) => {}
+            None => panic!("no end"),
+        }
+    }
+}
+
+fn mulaw(samples: &[f32]) -> Vec<u8> {
+    let mut packetizer = RtpOutboundMediaSession::new(AudioCodec::Pcmu, 0, 1, 0, 0, 20).unwrap();
+    packetizer
+        .packetize_audio_frame(samples)
+        .unwrap()
+        .payload
+        .to_vec()
+}
+
+#[tokio::test]
+async fn repeated_requests_get_the_same_answers_and_start_one_call() {
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "repeats").await;
+    phone.invite().await;
+    phone.invite().await;
+    let trying = phone.expect("SIP/2.0 100").await;
+    assert_eq!(phone.receive().await, trying);
+
+    let incoming = server.next_call().await.unwrap();
+    assert_eq!(incoming.info().from, "+15550199");
+    assert_eq!(incoming.info().to, "+15550100");
+    incoming.ringing().await;
+    let ringing = phone.expect("SIP/2.0 180").await;
+    phone.invite().await;
+    assert_eq!(phone.receive().await, ringing);
+
+    let mut call = incoming.accept(AcceptOptions::new(echo())).await.unwrap();
+    let answer = phone.expect("SIP/2.0 200").await;
+    assert_eq!(header(&answer, "To"), header(&ringing, "To"));
+    assert!(answer.contains("a=rtpmap:96 telephone-event/8000"));
+    // Lost: it comes again, and again when asked for.
+    assert_eq!(phone.receive().await, answer);
+    phone.invite().await;
+    assert_eq!(phone.receive().await, answer);
+    phone.take_answer(&answer);
+    phone.ack(1).await;
+    phone.ack(1).await;
+    assert!(matches!(
+        call.next_event().await,
+        Some(CallEvent::Answered { .. })
+    ));
+    phone.silent_for(1500 * Duration::from_millis(1)).await;
+    assert_eq!(server.active_calls(), 1);
+    assert!(timeout(Duration::from_millis(10), server.next_call())
+        .await
+        .is_err());
+
+    let bye = phone.message("BYE", 2, "", "");
+    phone.send(&bye).await;
+    let goodbye = phone.expect("SIP/2.0 200").await;
+    phone.send(&bye).await;
+    assert_eq!(phone.receive().await, goodbye);
+    let report = end_of(&mut call).await;
+    assert_eq!(report.cause, EndCause::CallerHangup);
+    assert!(report.answered_at.is_some());
+    assert!(report.duration >= Duration::from_millis(1500), "{report:?}");
+    assert!(report.duration < Duration::from_millis(2500), "{report:?}");
+    assert_eq!(server.active_calls(), 0);
+}
+
+#[tokio::test]
+async fn sends_a_steady_stream_and_counts_only_speech_as_speech() {
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "steady").await;
+    let options = AcceptOptions {
+        tap: true,
+        ..AcceptOptions::new(Arc::new(Manifest {
+            version: "v1".into(),
+            ..Default::default()
+        }))
+    };
+    let mut call = phone.call(&server, options).await;
+    let mut tap = call.take_tap().unwrap();
+    let heard = phone.hear(SECOND).await;
+    assert!((45..=55).contains(&heard.len()), "{}", heard.len());
+    assert!(heard
+        .windows(2)
+        .all(|pair| pair[1].info.sequence == pair[0].info.sequence.wrapping_add(1)));
+    let stats = call.handle().stats();
+    assert_eq!(stats.agent_audio, Duration::ZERO);
+    assert!(stats.silence_sent >= Duration::from_millis(900));
+    let mut next = 0;
+    while let Some(frame) = tap.try_recv() {
+        assert_eq!(frame.index, next);
+        assert!(!frame.sent_is_agent);
+        next += 1;
+    }
+    assert!((45..=60).contains(&next), "{next}");
+}
+
+#[tokio::test]
+async fn hanging_up_repeats_the_bye_until_it_is_answered() {
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "hangup").await;
+    let call = phone.call(&server, AcceptOptions::new(echo())).await;
+    let handle = call.handle();
+    let hangup = tokio::spawn(async move { handle.hangup("agent_done").await });
+    let bye = phone.expect("BYE sip:a@127.0.0.1").await;
+    assert!(header(&bye, "From").ends_with(&format!("tag={}", phone.to_tag)));
+    assert!(header(&bye, "To").ends_with("tag=phone"));
+    assert_eq!(phone.receive().await, bye);
+    // The host knows at once; hangup() waits for the goodbye.
+    let report = timeout(SECOND, call.handle().ended()).await.unwrap();
+    assert_eq!(report.cause, EndCause::Host("agent_done".into()));
+    assert!(!hangup.is_finished());
+    phone
+        .send(&format!(
+            "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: hangup\r\n\
+             CSeq: {}\r\nContent-Length: 0\r\n\r\n",
+            header(&bye, "Via"),
+            header(&bye, "From"),
+            header(&bye, "To"),
+            header(&bye, "CSeq"),
+        ))
+        .await;
+    assert_eq!(timeout(SECOND, hangup).await.unwrap().unwrap(), report);
+    phone.silent_for(2 * SECOND).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_call_is_not_answered() {
+    let server = server(config()).await;
+    let phone = Phone::new(&server, "cancel").await;
+    phone.invite().await;
+    phone.expect("SIP/2.0 100").await;
+    let incoming = server.next_call().await.unwrap();
+    phone.send(&phone.message("CANCEL", 1, "", "")).await;
+    phone.expect("SIP/2.0 200").await;
+    phone.expect("SIP/2.0 487").await;
+    timeout(SECOND, incoming.cancelled()).await.unwrap();
+    assert!(matches!(
+        incoming.accept(AcceptOptions::new(echo())).await,
+        Err(Error::CallCancelled)
+    ));
+    // Repeated until acknowledged, then no more.
+    phone.expect("SIP/2.0 487").await;
+    phone.send(&phone.message("ACK", 1, "refused", "")).await;
+    phone.silent_for(1500 * Duration::from_millis(1)).await;
+    assert_eq!(server.active_calls(), 0);
+}
+
+#[tokio::test]
+async fn hosts_refuse_with_any_status_and_a_full_server_with_503() {
+    let config = TelephonyTransportConfig {
+        max_active_calls: 1,
+        ..config()
+    };
+    let server = server(config).await;
+    let refused = Phone::new(&server, "refused").await;
+    refused.invite().await;
+    refused.expect("SIP/2.0 100").await;
+    let incoming = server.next_call().await.unwrap();
+    // The one place is taken while the host thinks.
+    let full = Phone::new(&server, "full").await;
+    full.invite().await;
+    full.expect("SIP/2.0 503").await;
+    incoming
+        .reject_with(486, "Busy\r\nEvil: yes", Some(7))
+        .await;
+    let busy = refused.expect("SIP/2.0 486 Busy").await;
+    assert_eq!(header(&busy, "Retry-After"), "7");
+    assert!(!busy.contains("\r\nEvil"));
+    assert_eq!(refused.receive().await, busy);
+    refused
+        .send(&refused.message("ACK", 1, "refused", ""))
+        .await;
+    refused.silent_for(1200 * Duration::from_millis(1)).await;
+
+    // Dropped without a decision.
+    let dropped = Phone::new(&server, "dropped").await;
+    dropped.invite().await;
+    dropped.expect("SIP/2.0 100").await;
+    drop(server.next_call().await.unwrap());
+    dropped.expect("SIP/2.0 503").await;
+
+    server.set_draining(true);
+    let late = Phone::new(&server, "late").await;
+    late.send(&late.message("OPTIONS", 1, "", "")).await;
+    late.expect("SIP/2.0 503").await;
+    late.invite().await;
+    late.expect("SIP/2.0 503").await;
+}
+
+#[tokio::test]
+async fn hold_stops_the_audio_and_resume_brings_it_back() {
+    let config = TelephonyTransportConfig {
+        media_timeout_ms: 700,
+        ..config()
+    };
+    let server = server(config).await;
+    let mut phone = Phone::new(&server, "hold").await;
+    let mut call = phone.call(&server, AcceptOptions::new(echo())).await;
+    assert!(!phone.hear(Duration::from_millis(200)).await.is_empty());
+
+    let hold = phone.message("INVITE", 2, "", &phone.sdp("sendonly"));
+    phone.send(&hold).await;
+    let answer = phone.expect("SIP/2.0 200").await;
+    assert!(answer.contains("a=recvonly"), "{answer}");
+    phone.ack(2).await;
+    assert!(matches!(
+        call.next_event().await,
+        Some(CallEvent::Hold { on: true, .. })
+    ));
+    phone.hear(Duration::from_millis(50)).await;
+    // Longer than the media timeout, which must not count.
+    assert_eq!(phone.hear(SECOND).await.len(), 0);
+
+    phone
+        .send(&phone.message("INVITE", 3, "", &phone.sdp("sendrecv")))
+        .await;
+    phone.expect("SIP/2.0 200").await;
+    phone.ack(3).await;
+    assert!(matches!(
+        call.next_event().await,
+        Some(CallEvent::Hold { on: false, .. })
+    ));
+    // What was said to nobody (the echo of silence, here) comes first.
+    phone.speak(0.25, 100).await;
+    assert!(phone
+        .hear(Duration::from_millis(300))
+        .await
+        .iter()
+        .any(|packet| packet.payload[..] == mulaw(&[0.25; 160])[..]));
+
+    // What it cannot do is refused, and the call goes on.
+    phone
+        .send(
+            &phone.message(
+                "INVITE",
+                4,
+                "",
+                &phone
+                    .sdp("sendrecv")
+                    .replace("0 8 96", "9")
+                    .replace("a=rtpmap:96 telephone-event/8000\r\n", ""),
+            ),
+        )
+        .await;
+    phone.expect("SIP/2.0 488").await;
+    phone.ack(4).await;
+    assert_eq!(server.active_calls(), 1);
+    // And then the caller is gone without a word.
+    let report = end_of(&mut call).await;
+    assert_eq!(report.cause, EndCause::MediaTimeout);
+    assert!(report.last_caller_media_at.unwrap() < report.ended_at);
+    phone.expect("BYE").await;
+}
+
+#[tokio::test]
+async fn a_key_press_is_one_digit_however_it_arrives() {
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "digits").await;
+    let mut call = phone.call(&server, AcceptOptions::new(echo())).await;
+    phone.speak(0.1, 5).await;
+    let media = phone.media.unwrap();
+    // Key 5: the start is lost, packets are doubled, the end comes 3 times.
+    let mut sequence = 1_000_u16;
+    let key = |sequence: u16, timestamp: u32, event: u8, end: bool, duration: u16| {
+        let mut packet = vec![0x80, 96];
+        packet.extend(sequence.to_be_bytes());
+        packet.extend(timestamp.to_be_bytes());
+        packet.extend(7_u32.to_be_bytes());
+        packet.extend([event, if end { 0x8a } else { 0x0a }]);
+        packet.extend(duration.to_be_bytes());
+        packet
+    };
+    for (timestamp, event) in [(5_000, 5), (9_000, 5), (13_000, 11)] {
+        for (end, duration) in [(false, 320), (false, 480), (true, 640), (true, 640)] {
+            sequence += 1;
+            let packet = key(sequence, timestamp, event, end, duration);
+            phone.rtp.send_to(&packet, media).await.unwrap();
+            phone.rtp.send_to(&packet, media).await.unwrap();
+        }
+    }
+    let info = "Content-Type: application/dtmf-relay\r\n";
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The same `#` by INFO as well, and then a 7 only so.
+    for (cseq, body) in [(2, "Signal=#\r\nDuration=80\r\n"), (3, "Signal=7\r\n")] {
+        phone.send(&phone.message("INFO", cseq, info, body)).await;
+        phone.expect("SIP/2.0 200").await;
+    }
+    phone.send(&phone.message("BYE", 4, "", "")).await;
+    let mut digits = String::new();
+    while let Some(event) = call.next_event().await {
+        if let CallEvent::Digit { digit, .. } = event {
+            digits.push(digit);
+        }
+    }
+    assert_eq!(digits, "55#7");
+}
+
+#[tokio::test]
+async fn two_callers_hear_only_themselves() {
+    let server = server(config()).await;
+    let mut one = Phone::new(&server, "one").await;
+    let mut two = Phone::new(&server, "two").await;
+    let _first = one.call(&server, AcceptOptions::new(echo())).await;
+    let _second = two.call(&server, AcceptOptions::new(echo())).await;
+    tokio::join!(one.speak(0.25, 50), two.speak(-0.5, 50));
+    let (heard_one, heard_two) = tokio::join!(one.hear(SECOND), two.hear(SECOND));
+    let (own, other) = (mulaw(&[0.25; 160]), mulaw(&[-0.5; 160]));
+    let count = |heard: &[RtpPacket], sample: u8| {
+        heard
+            .iter()
+            .filter(|packet| packet.payload.contains(&sample))
+            .count()
+    };
+    assert!(count(&heard_one, own[0]) >= 45);
+    assert_eq!(count(&heard_one, other[0]), 0);
+    assert!(count(&heard_two, other[0]) >= 45);
+    assert_eq!(count(&heard_two, own[0]), 0);
+}
+
+#[tokio::test]
+async fn an_invite_without_sdp_gets_an_offer() {
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "late-offer").await;
+    phone.send(&phone.message("INVITE", 1, "", "")).await;
+    phone.expect("SIP/2.0 100").await;
+    let mut call = accept(&server, AcceptOptions::new(echo())).await;
+    let offer = phone.expect("SIP/2.0 200").await;
+    assert!(offer.contains("RTP/AVP 0 8 101"), "{offer}");
+    phone.take_answer(&offer);
+    assert_eq!(phone.hear(Duration::from_millis(200)).await.len(), 0);
+    let sdp = phone.sdp("sendrecv");
+    let content_type = "Content-Type: application/sdp\r\n";
+    phone
+        .send(&phone.message("ACK", 1, content_type, &sdp))
+        .await;
+    assert!(matches!(
+        call.next_event().await,
+        Some(CallEvent::Answered { .. })
+    ));
+    assert!(phone.hear(Duration::from_millis(500)).await.len() > 15);
+}
+
+#[tokio::test]
+async fn shutdown_says_goodbye_and_strangers_are_refused() {
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "shutdown").await;
+    let mut call = phone.call(&server, AcceptOptions::new(echo())).await;
+    // A BYE of somebody who knows the Call-ID but not our tag.
+    let mut stranger = Phone::new(&server, "shutdown").await;
+    stranger.to_tag = "guess".into();
+    stranger.cseq = 9;
+    stranger
+        .send(&stranger.message("BYE", stranger.cseq, "", ""))
+        .await;
+    stranger.expect("SIP/2.0 481").await;
+    assert_eq!(server.active_calls(), 1);
+
+    server.shutdown(Duration::from_millis(100)).await;
+    phone.expect("BYE").await;
+    let report = end_of(&mut call).await;
+    assert_eq!(report.cause, EndCause::Host("server_shutdown".into()));
+    assert!(server.next_call().await.is_none());
+}

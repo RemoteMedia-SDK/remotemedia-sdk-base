@@ -5,7 +5,9 @@
 //! host names it ([`SessionScope::Shared`], for conferences).
 
 use async_trait::async_trait;
+use dashmap::{mapref::entry::Entry, DashMap};
 use remotemedia_core::manifest::Manifest;
+use remotemedia_core::transport::session_control::SessionControl;
 use remotemedia_core::transport::session_router::ClientOutputReceivers;
 use remotemedia_core::transport::{
     Participant, ParticipantSessionHandle, PipelineExecutor, SessionHandle,
@@ -15,6 +17,7 @@ use remotemedia_core::{Error, Result};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
 /// Which engine session a call runs in.
@@ -216,4 +219,39 @@ fn closed(session_id: &str) -> Error {
     Error::Execution(format!(
         "telephony participant stream for session {session_id} is closed"
     ))
+}
+
+/// Session-wide flush requests (`SessionControl::request_flush_audio`) by
+/// session, fanned out to the session's calls: a session has one hook.
+#[derive(Default)]
+pub(crate) struct SessionFlushes {
+    sessions: Arc<DashMap<String, broadcast::Sender<()>>>,
+}
+
+impl SessionFlushes {
+    /// The requests of `control`'s session. The first call of a session
+    /// installs the session's flush hook; every call of the session then
+    /// receives each request.
+    pub async fn subscribe(&self, control: &Arc<SessionControl>) -> broadcast::Receiver<()> {
+        let session_id = control.session_id().to_string();
+        let (flushes, receiver) = match self.sessions.entry(session_id.clone()) {
+            Entry::Occupied(entry) => return entry.get().subscribe(),
+            Entry::Vacant(entry) => {
+                let (flushes, receiver) = broadcast::channel(8);
+                entry.insert(flushes.clone());
+                (flushes, receiver)
+            }
+        };
+        let (hook, mut requests) = mpsc::channel(4);
+        control.install_flush_audio_hook(hook).await;
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            while requests.recv().await.is_some() {
+                let _ = flushes.send(());
+            }
+            // The session ended, or another transport took its hook.
+            sessions.remove_if(&session_id, |_, current| current.same_channel(&flushes));
+        });
+        receiver
+    }
 }

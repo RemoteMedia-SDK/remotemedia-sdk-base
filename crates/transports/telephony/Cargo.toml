@@ -19,11 +19,13 @@ remotemedia-types = { git = "https://github.com/RemoteMedia-SDK/remotemedia-plug
 async-trait = { workspace = true }
 dashmap = { workspace = true }
 ipnet = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
+uuid = { workspace = true }
 opus = { git = "https://github.com/DCNick3/opus-rs.git", branch = "unsafe-libopus", default-features = false, features = ["unsafe-libopus-backend"] }
 
 [dev-dependencies]

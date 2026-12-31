@@ -290,7 +290,7 @@ struct Rig {
     inputs: mpsc::UnboundedReceiver<TransportData>,
     session_flush: broadcast::Sender<()>,
     stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<MediaEnd>,
 }
 
 async fn rig(session: &str) -> Rig {

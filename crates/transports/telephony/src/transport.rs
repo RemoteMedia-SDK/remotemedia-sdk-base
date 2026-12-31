@@ -1,6 +1,7 @@
 //! Telephony transport implementation.
 
-use crate::call_stream::{self, SessionScope};
+use crate::access::AccessControl;
+use crate::call_stream::{self, SessionFlushes, SessionScope};
 use crate::codec::CodecMap;
 use crate::rtp::{RtpPortAllocator, RtpPortLease};
 use crate::sdp::NegotiatedAudio;
@@ -11,13 +12,12 @@ use crate::session::{
 };
 use crate::sip::{
     build_method_not_allowed, build_options_ok, build_response, extract_raw_method, parse_request,
-    SipMethod, SipRequest, SipTransactionResponse, SUPPORTED_METHODS,
+    SipMethod, SipRequest, SipTransactionResponse,
 };
 use crate::CallMetrics;
-use crate::{Error, Result, SipAccessMode, TelephonyTransportConfig};
+use crate::{Error, Result, TelephonyTransportConfig};
 use async_trait::async_trait;
 use dashmap::DashMap;
-use ipnet::IpNet;
 use remotemedia_core::manifest::Manifest;
 use remotemedia_core::transport::session_control::SessionControl;
 use remotemedia_core::transport::turn_audio::FlushTarget;
@@ -26,9 +26,7 @@ use remotemedia_core::transport::{
     TransportData,
 };
 use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -44,37 +42,14 @@ pub struct TelephonyTransport {
     sessions: CallSessionRegistry,
     rtp_ports: RtpPortAllocator,
     metrics: Arc<Mutex<CallMetrics>>,
-    rate_limits: DashMap<IpAddr, PeerRateState>,
+    access: AccessControl,
     /// Answered calls by Call-ID: the session's control and the caller leg,
     /// to publish `media_ready` at the caller's ACK and `media_lost` when
     /// the call ends.
     answered: DashMap<String, (Arc<SessionControl>, String)>,
     /// Session-wide flush requests (`SessionControl::request_flush_audio`)
     /// by pipeline session id, fanned out to the session's calls.
-    session_flushes: Arc<DashMap<String, broadcast::Sender<()>>>,
-}
-
-/// Per-peer rate-limit state.
-struct PeerRateState {
-    /// Timestamps of requests within the current sliding window.
-    timestamps: Vec<Instant>,
-    /// When the peer was banned until.
-    banned_until: Option<Instant>,
-}
-
-impl Default for PeerRateState {
-    fn default() -> Self {
-        Self {
-            timestamps: Vec::new(),
-            banned_until: None,
-        }
-    }
-}
-
-/// Result of peer access control check.
-enum PeerAccess {
-    Allowed,
-    Rejected,
+    session_flushes: SessionFlushes,
 }
 
 /// Accepted inbound SIP call attached to a pipeline stream session.
@@ -140,14 +115,14 @@ impl TelephonyTransport {
         config.validate()?;
         let rtp_ports = RtpPortAllocator::new(config.rtp_port_start, config.rtp_port_end)?;
         Ok(Self {
+            access: AccessControl::new(&config),
             config,
             executor,
             sessions: CallSessionRegistry::default(),
             rtp_ports,
             metrics: Arc::new(Mutex::new(CallMetrics::default())),
-            rate_limits: DashMap::new(),
             answered: DashMap::new(),
-            session_flushes: Arc::new(DashMap::new()),
+            session_flushes: SessionFlushes::default(),
         })
     }
 
@@ -195,7 +170,7 @@ impl TelephonyTransport {
     /// Receive and handle a single SIP UDP datagram.
     pub async fn recv_sip_once(&self, socket: &UdpSocket) -> Result<Option<SocketAddr>> {
         // Periodically evict expired rate limit entries
-        self.evict_expired_rate_limits();
+        self.access.forget_idle_peers();
 
         let mut buf = vec![0_u8; self.config.max_sip_datagram_bytes];
         let (len, peer) = socket.recv_from(&mut buf).await?;
@@ -233,22 +208,19 @@ impl TelephonyTransport {
 
         // Phase 1: Access control (before any parsing)
         if let Some(peer) = peer {
-            match self.ensure_peer_allowed_result(peer) {
-                PeerAccess::Allowed => {}
-                PeerAccess::Rejected => {
-                    // Build minimal 403 response from raw bytes
-                    let via = crate::sip::extract_via_from_raw(datagram);
-                    let mut resp = String::from("SIP/2.0 403 Forbidden\r\n");
-                    if let Some(v) = via {
-                        resp.push_str(&format!("Via: {v}\r\n"));
-                    }
-                    resp.push_str("Server: RemoteMedia Telephony\r\n");
-                    resp.push_str("Content-Length: 0\r\n\r\n");
-                    return Ok(Some(SipTransactionResponse {
-                        status_code: 403,
-                        bytes: resp.into_bytes(),
-                    }));
+            if !self.access.allows(peer) {
+                // Build minimal 403 response from raw bytes
+                let via = crate::sip::extract_via_from_raw(datagram);
+                let mut resp = String::from("SIP/2.0 403 Forbidden\r\n");
+                if let Some(v) = via {
+                    resp.push_str(&format!("Via: {v}\r\n"));
                 }
+                resp.push_str("Server: RemoteMedia Telephony\r\n");
+                resp.push_str("Content-Length: 0\r\n\r\n");
+                return Ok(Some(SipTransactionResponse {
+                    status_code: 403,
+                    bytes: resp.into_bytes(),
+                }));
             }
         }
 
@@ -263,8 +235,14 @@ impl TelephonyTransport {
 
         // Phase 3: Rate limiting (after access control, before parsing)
         if let Some(peer) = peer {
-            if let Some(rate_response) = self.check_rate_limit_response(peer.ip()) {
-                return Ok(Some(rate_response));
+            if self.access.over_rate(peer.ip()) {
+                return Ok(Some(SipTransactionResponse {
+                    status_code: 503,
+                    bytes: b"SIP/2.0 503 Service Unavailable\r\n\
+                             Server: RemoteMedia Telephony\r\n\
+                             Content-Length: 0\r\n\r\n"
+                        .to_vec(),
+                }));
             }
         }
 
@@ -310,146 +288,6 @@ impl TelephonyTransport {
                 Ok(None)
             }
         }
-    }
-
-    /// The session-wide flush requests of `control`'s session. The first
-    /// call of a session installs the session's flush hook; every call of
-    /// the session then receives each request.
-    async fn subscribe_session_flushes(
-        &self,
-        control: &Arc<SessionControl>,
-    ) -> broadcast::Receiver<()> {
-        let session_id = control.session_id().to_string();
-        let (flushes, hook) = match self.session_flushes.entry(session_id.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => return entry.get().subscribe(),
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                let (flushes, _) = broadcast::channel(8);
-                entry.insert(flushes.clone());
-                (flushes, tokio::sync::mpsc::channel::<()>(4))
-            }
-        };
-        let receiver = flushes.subscribe();
-        let (hook_tx, mut hook_rx) = hook;
-        control.install_flush_audio_hook(hook_tx).await;
-        let sessions = Arc::clone(&self.session_flushes);
-        tokio::spawn(async move {
-            while hook_rx.recv().await.is_some() {
-                let _ = flushes.send(());
-            }
-            // The session ended, or another transport took its hook.
-            sessions.remove_if(&session_id, |_, current| current.same_channel(&flushes));
-        });
-        receiver
-    }
-
-    fn ensure_peer_allowed_result(&self, peer: SocketAddr) -> PeerAccess {
-        match self.config.access_mode {
-            SipAccessMode::AllowList => {
-                if self.config.allowed_peers.is_empty() {
-                    return PeerAccess::Rejected;
-                }
-                if self
-                    .config
-                    .allowed_peers
-                    .iter()
-                    .any(|entry| peer_allowed_by_entry(entry, peer))
-                {
-                    PeerAccess::Allowed
-                } else {
-                    PeerAccess::Rejected
-                }
-            }
-            SipAccessMode::DenyList => {
-                if self
-                    .config
-                    .blocked_peers
-                    .iter()
-                    .any(|entry| peer_allowed_by_entry(entry, peer))
-                {
-                    PeerAccess::Rejected
-                } else {
-                    PeerAccess::Allowed
-                }
-            }
-        }
-    }
-
-    fn check_rate_limit_response(&self, peer_ip: IpAddr) -> Option<SipTransactionResponse> {
-        if !self.config.rate_limit.enabled {
-            return None;
-        }
-
-        let now = Instant::now();
-        let config = &self.config.rate_limit;
-
-        let mut entry = self
-            .rate_limits
-            .entry(peer_ip)
-            .or_insert_with(|| PeerRateState::default());
-
-        // Check if banned
-        if let Some(banned_until) = entry.banned_until {
-            if now < banned_until {
-                let mut resp = String::from("SIP/2.0 503 Service Unavailable\r\n");
-                resp.push_str("Server: RemoteMedia Telephony\r\n");
-                resp.push_str("Content-Length: 0\r\n\r\n");
-                return Some(SipTransactionResponse {
-                    status_code: 503,
-                    bytes: resp.into_bytes(),
-                });
-            }
-            // Ban expired, reset state
-            entry.timestamps.clear();
-            entry.banned_until = None;
-        }
-
-        // Remove expired timestamps
-        let window_start = now - std::time::Duration::from_secs(config.window_seconds);
-        entry.timestamps.retain(|&t| t > window_start);
-
-        // Check rate
-        if entry.timestamps.len() >= config.max_requests_per_window as usize {
-            entry.banned_until =
-                Some(now + std::time::Duration::from_secs(config.ban_duration_seconds));
-            let mut resp = String::from("SIP/2.0 503 Service Unavailable\r\n");
-            resp.push_str("Server: RemoteMedia Telephony\r\n");
-            resp.push_str("Content-Length: 0\r\n\r\n");
-            return Some(SipTransactionResponse {
-                status_code: 503,
-                bytes: resp.into_bytes(),
-            });
-        }
-
-        entry.timestamps.push(now);
-        None
-    }
-
-    fn evict_expired_rate_limits(&self) {
-        if !self.config.rate_limit.enabled {
-            return;
-        }
-
-        let now = std::time::Instant::now();
-        let ban_duration =
-            std::time::Duration::from_secs(self.config.rate_limit.ban_duration_seconds);
-        let window_duration = std::time::Duration::from_secs(self.config.rate_limit.window_seconds);
-
-        self.rate_limits.retain(|_, entry| {
-            // Keep if recently banned
-            if let Some(banned_until) = entry.banned_until {
-                now < banned_until
-            } else {
-                // Keep if has recent timestamps
-                entry.timestamps.iter().any(|&t| now - t < window_duration)
-            }
-        });
-    }
-
-    /// Check if a peer socket address is allowed by a single peer entry.
-    ///
-    /// Supports: exact IP, full socket address, CIDR notation, wildcard `*`.
-    fn peer_allowed_by_entry(&self, entry: &str, peer: SocketAddr) -> bool {
-        peer_allowed_by_entry(entry, peer)
     }
 
     fn handle_invite(&self, request: &SipRequest) -> Result<SipTransactionResponse> {
@@ -626,7 +464,7 @@ impl TelephonyTransport {
             rx
         });
         let session_flushes = match &session_control {
-            Some(control) => Some(self.subscribe_session_flushes(control).await),
+            Some(control) => Some(self.session_flushes.subscribe(control).await),
             None => None,
         };
         Ok(AcceptedCall {
@@ -717,38 +555,6 @@ fn service_unavailable(request: &SipRequest) -> SipTransactionResponse {
         status_code: 503,
         bytes: build_response(request, 503, "Service Unavailable", "", None).into_bytes(),
     }
-}
-
-/// Check if a peer socket address is allowed by a single peer entry.
-///
-/// Supports: exact IP, full socket address, CIDR notation, wildcard `*`.
-fn peer_allowed_by_entry(entry: &str, peer: SocketAddr) -> bool {
-    let entry = entry.trim();
-
-    // Wildcard allows all
-    if entry == "*" {
-        return true;
-    }
-
-    // Try CIDR notation first
-    if entry.contains('/') {
-        if let Ok(cidr) = IpNet::from_str(entry) {
-            return cidr.contains(&peer.ip());
-        }
-    }
-
-    // Try full socket address (IP:port)
-    if let Ok(addr) = entry.parse::<SocketAddr>() {
-        return addr == peer;
-    }
-
-    // Try exact IP address
-    if let Ok(ip) = entry.parse::<IpAddr>() {
-        return peer.ip() == ip;
-    }
-
-    // Unknown format — reject
-    false
 }
 
 #[cfg(test)]
