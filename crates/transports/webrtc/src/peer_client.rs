@@ -40,6 +40,7 @@ use webrtc::track::track_remote::TrackRemote;
 
 use crate::generated::DataBuffer;
 use crate::media::audio::{AudioDecoder, AudioEncoder, AudioEncoderConfig};
+use crate::peer::ClientConnection;
 use crate::{Error, Result};
 
 /// The peer id the server answers as.
@@ -327,7 +328,7 @@ impl PeerClient {
         // gathers no loopback candidates.
         let mut settings = SettingEngine::default();
         settings.set_network_types(vec![webrtc::ice::network_type::NetworkType::Udp4]);
-        let rtc = Arc::new(
+        let rtc = ClientConnection::from(
             APIBuilder::new()
                 .with_media_engine(media)
                 .with_setting_engine(settings)
@@ -520,7 +521,7 @@ impl PeerClient {
 
         Ok(Self {
             peer_id: options.peer_id,
-            rtc,
+            rtc: rtc.release(),
             channel,
             audio_out,
             video_out,
@@ -550,6 +551,12 @@ impl PeerClient {
     /// Which stream each answered section carries.
     pub fn answered_media(&self) -> &[AnsweredSection] {
         &self.answered
+    }
+
+    /// The peer connection, for a test that opens a channel of its own.
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> &Arc<RTCPeerConnection> {
+        &self.rtc
     }
 
     /// Whether the pipeline data channel is open.

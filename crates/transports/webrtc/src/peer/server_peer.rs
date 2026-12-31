@@ -1686,12 +1686,14 @@ impl ServerPeer {
 
         // Set up incoming track handlers (audio from client microphone)
         let peer_id_for_track = self.peer_id.clone();
-        let peer_connection_for_track = Arc::clone(&self.peer_connection);
+        // The connection owns this handler: an `Arc` in it would keep the
+        // connection, its sockets and its threads for good.
+        let peer_connection_for_track = Arc::downgrade(&self.peer_connection);
 
         self.peer_connection.on_track(move |track, _receiver, _transceiver| {
                 let peer_id = peer_id_for_track.clone();
                 let dc_input_tx = dc_input_tx_for_track.clone();
-                let peer_connection = Arc::clone(&peer_connection_for_track);
+                let peer_connection = peer_connection_for_track.clone();
                 let output_allocator = allocator_for_track.clone();
 
                 Box::pin(async move {
@@ -1713,17 +1715,18 @@ impl ServerPeer {
 
                     info!("Starting audio reception task for peer {}", peer_id);
 
+                    // The decoder is all the task needs of the connection.
+                    let Some(peer_connection) = peer_connection.upgrade() else {
+                        debug!("Peer {} left before its track was read", peer_id);
+                        return;
+                    };
+                    let Some(audio_track) = peer_connection.audio_track().await else {
+                        error!("No audio track available for decoding for peer {}", peer_id);
+                        return;
+                    };
+
                     // Spawn task to continuously read RTP packets and decode audio
                     tokio::spawn(async move {
-                        // Get the audio track decoder
-                        let audio_track = match peer_connection.audio_track().await {
-                            Some(track) => track,
-                            None => {
-                                error!("No audio track available for decoding for peer {}", peer_id);
-                                return;
-                            }
-                        };
-
                         // Track consecutive read errors so a genuinely
                         // closed track terminates the loop eventually,
                         // but one transient RTP hiccup (e.g. a stray
@@ -2295,6 +2298,10 @@ mod turn_flush_tests;
 #[cfg(test)]
 #[path = "media_ready_tests.rs"]
 mod media_ready_tests;
+
+#[cfg(all(test, feature = "ws-signaling"))]
+#[path = "release_tests.rs"]
+mod release_tests;
 
 #[cfg(all(test, feature = "video"))]
 #[path = "video_dispatch_tests.rs"]
