@@ -23,6 +23,10 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
+/// Lost packets replaced by silence for one gap: one second at 20 ms. The rest
+/// of a longer gap is left out.
+const MAX_CONCEALED_PACKETS: u32 = 50;
+
 /// RTP packet metadata tracked before packet payload decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtpPacketInfo {
@@ -361,15 +365,20 @@ impl RtpMediaSession {
     fn receive_packet(&mut self, packet: RtpPacket) -> Result<Vec<TransportData>> {
         match self.jitter.push(packet) {
             JitterDecision::Accepted => {}
-            JitterDecision::Duplicate | JitterDecision::Late => return Ok(Vec::new()),
+            JitterDecision::Duplicate | JitterDecision::Late | JitterDecision::Unconfirmed => {
+                return Ok(Vec::new())
+            }
         }
 
         let mut frames = Vec::new();
         while let Some(packet) = self.jitter.pop_ready() {
             frames.push(self.packet_to_transport_data(packet)?);
         }
-        if let Some(missing_sequence) = self.jitter.skip_missing_if_needed() {
-            frames.push(self.plc_transport_data(missing_sequence));
+        while let Some(gap) = self.jitter.skip_gap_if_needed() {
+            // Silence in place of the lost audio keeps the caller's timing.
+            for offset in 0..gap.count.min(MAX_CONCEALED_PACKETS) as u16 {
+                frames.push(self.plc_transport_data(gap.first.wrapping_add(offset)));
+            }
             while let Some(packet) = self.jitter.pop_ready() {
                 frames.push(self.packet_to_transport_data(packet)?);
             }
@@ -1055,5 +1064,25 @@ mod tests {
         assert!(frames
             .iter()
             .any(|frame| frame.metadata.get("telephony.plc").is_some()));
+    }
+
+    #[test]
+    fn caller_audio_goes_on_after_the_sequence_wraps() {
+        let mut codecs = CodecMap::default();
+        codecs.insert(0, AudioCodec::Pcmu).unwrap();
+        let mut session = RtpMediaSession::new(
+            "call".into(),
+            "caller".into(),
+            ParticipantRole::User,
+            codecs,
+            4,
+        );
+        let mut packetizer = RtpPacketizer::new(0, 7, 60_000, 0, 160).unwrap();
+        // 50 minutes of 20 ms packets, two wraps.
+        for index in 0..150_000 {
+            let datagram = packetizer.packetize(vec![0xff; 160]).write();
+            let frames = session.receive_datagram(&datagram).unwrap();
+            assert_eq!(frames.len(), 1, "packet {index}");
+        }
     }
 }
