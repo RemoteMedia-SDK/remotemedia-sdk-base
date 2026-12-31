@@ -10,6 +10,7 @@ mod turn_tests;
 
 use crate::codec::{decode_g711, encode_g711, CodecMap, OpusCodec};
 use crate::jitter::{JitterBuffer, JitterDecision, JitterGap, JitterStats};
+use crate::resample::Resampler;
 use crate::session::{apply_frame_metadata, CallId, CallLegId, ParticipantRole};
 use crate::{AudioCodec, Error, Result};
 use remotemedia_core::audio::pcm_frames::AudioPcmPacketizer;
@@ -619,6 +620,8 @@ pub struct RtpOutboundMediaSession {
     opus: Option<OpusCodec>,
     expected_samples_per_frame: usize,
     pcm: AudioPcmPacketizer,
+    /// Conversion of the audio being queued, and whose it is.
+    resampler: Option<(Resampler, Option<TurnTag>)>,
     /// Turn-tagged audio (and end marks) waiting behind `pcm`, whole inputs
     /// in order, so one turn can be dropped (openspec:
     /// add-ai-sdk-voice-library). Untagged audio bypasses it while it is
@@ -684,6 +687,7 @@ impl RtpOutboundMediaSession {
             },
             expected_samples_per_frame: samples_per_frame as usize,
             pcm: AudioPcmPacketizer::new(samples_per_frame as usize),
+            resampler: None,
             waiting: Default::default(),
             waiting_samples: 0,
             segments: Default::default(),
@@ -758,8 +762,8 @@ impl RtpOutboundMediaSession {
     }
 
     /// Queue an owning input. Matching mono PCM retains its original storage.
-    /// Channel mixing computes directly into the resampled output; mono rate
-    /// conversion copies selected elements and is governed by the session policy.
+    /// Other rates are filtered and converted, which the session's copy policy
+    /// governs for mono input; the last 3 ms then wait for what follows.
     pub fn queue_audio(
         &mut self,
         samples: SharedBuffer<f32>,
@@ -787,13 +791,14 @@ impl RtpOutboundMediaSession {
         {
             return Ok(());
         }
-        let samples = prepare_pcm(
-            samples,
-            sample_rate,
-            channels,
-            self.codec.clock_rate_hz(),
-            &self.copies,
-        )?;
+        let samples = self.convert(samples, sample_rate, channels, tag.as_ref())?;
+        self.enqueue(samples, tag)
+    }
+
+    fn enqueue(&mut self, samples: SharedBuffer<f32>, tag: Option<TurnTag>) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
         if tag.is_none() && self.waiting.is_empty() {
             let count = samples.len();
             self.pcm
@@ -807,6 +812,62 @@ impl RtpOutboundMediaSession {
         Ok(())
     }
 
+    /// Mono audio at the codec's rate. A change of rate ends the last 3 ms of
+    /// what came before; so do the end of a chunk and of a turn.
+    fn convert(
+        &mut self,
+        samples: SharedBuffer<f32>,
+        sample_rate: u32,
+        channels: u32,
+        tag: Option<&TurnTag>,
+    ) -> Result<SharedBuffer<f32>> {
+        let channels = usize::try_from(channels)
+            .map_err(|_| Error::Rtp("PCM channel count overflow".into()))?;
+        if sample_rate == 0 || channels == 0 || samples.len() % channels != 0 {
+            return Err(Error::Rtp(
+                "invalid PCM rate, channel count or interleaved length".into(),
+            ));
+        }
+        let turn = |tag: Option<&TurnTag>| tag.map(|tag| tag.turn_id.clone());
+        let continues = self.resampler.as_ref().is_some_and(|(resampler, of)| {
+            resampler.source_rate == sample_rate && turn(of.as_ref()) == turn(tag)
+        });
+        if !continues {
+            self.finish_conversion()?;
+        }
+        let target_rate = self.codec.clock_rate_hz();
+        if sample_rate == target_rate {
+            return Ok(match channels {
+                1 => samples,
+                _ => mixed(&samples, channels).collect::<Vec<_>>().into(),
+            });
+        }
+
+        let (resampler, of) = self
+            .resampler
+            .get_or_insert_with(|| (Resampler::new(sample_rate, target_rate), None));
+        let converted = if channels == 1 {
+            let bytes = 4 * resampler.output_len(samples.len()) as u64;
+            self.copies
+                .materialize(CopyReason::VecMaterialization, bytes, || {
+                    resampler.push(samples.iter().copied())
+                })
+                .map_err(|error| Error::Rtp(error.to_string()))?
+        } else {
+            resampler.push(mixed(&samples, channels))
+        };
+        *of = tag.cloned();
+        Ok(converted.into())
+    }
+
+    /// Queue what the resampler still holds.
+    fn finish_conversion(&mut self) -> Result<()> {
+        match self.resampler.take() {
+            Some((resampler, tag)) => self.enqueue(resampler.finish().into(), tag),
+            None => Ok(()),
+        }
+    }
+
     /// The tagged text chunk's audio is all queued (a `speech_end`). Once the
     /// packets before this point have been taken, the chunk is reported as
     /// wholly released.
@@ -816,6 +877,9 @@ impl RtpOutboundMediaSession {
             .is_some_and(|tag| self.dropped.contains(&tag.turn_id))
         {
             return;
+        }
+        if let Err(error) = self.finish_conversion() {
+            tracing::warn!("end of speech lost: {error}");
         }
         self.waiting.push_back(Waiting::End(tag));
     }
@@ -856,6 +920,11 @@ impl RtpOutboundMediaSession {
     /// for more to follow it.
     pub(crate) fn next_frame(&mut self, finish: bool) -> Result<Option<OutboundFrame>> {
         self.feed()?;
+        if finish && self.pcm.queued_samples() == 0 && self.resampler.is_some() {
+            // Nothing follows at the moment: this was the end of it.
+            self.finish_conversion()?;
+            self.feed()?;
+        }
         let frame = if finish {
             self.pcm.finish()
         } else {
@@ -911,6 +980,7 @@ impl RtpOutboundMediaSession {
             _ => true,
         });
         self.waiting_samples -= dropped;
+        self.resampler.take_if(|(_, tag)| of_turn(tag));
         if self.segments.has_turn(turn_id) {
             dropped += self.pcm.queued_samples();
             self.pcm.clear();
@@ -950,6 +1020,7 @@ impl RtpOutboundMediaSession {
     /// Discard incomplete or rejected audio and release its retained owners.
     pub fn clear_pending_audio(&mut self) {
         self.pcm.clear();
+        self.resampler = None;
         self.waiting.clear();
         self.waiting_samples = 0;
         self.segments.clear();
@@ -958,53 +1029,11 @@ impl RtpOutboundMediaSession {
     }
 }
 
-fn prepare_pcm(
-    samples: SharedBuffer<f32>,
-    source_rate: u32,
-    channels: u32,
-    target_rate: u32,
-    copies: &CopyContext,
-) -> Result<SharedBuffer<f32>> {
-    let channels =
-        usize::try_from(channels).map_err(|_| Error::Rtp("PCM channel count overflow".into()))?;
-    if source_rate == 0 || target_rate == 0 || channels == 0 || samples.len() % channels != 0 {
-        return Err(Error::Rtp(
-            "invalid PCM rate, channel count or interleaved length".into(),
-        ));
-    }
-    if channels == 1 && source_rate == target_rate {
-        return Ok(samples);
-    }
-    let frames = samples.len() / channels;
-    let output_len =
-        usize::try_from((frames as u128 * u128::from(target_rate)) / u128::from(source_rate))
-            .map_err(|_| Error::Rtp("resampled PCM length overflow".into()))?;
-    let generate = || {
-        (0..output_len)
-            .map(|index| {
-                let frame =
-                    ((index as u128 * u128::from(source_rate)) / u128::from(target_rate)) as usize;
-                let start = frame * channels;
-                if channels == 1 {
-                    samples[start]
-                } else {
-                    samples[start..start + channels].iter().sum::<f32>() / channels as f32
-                }
-            })
-            .collect::<Vec<f32>>()
-    };
-    let output = if channels == 1 {
-        let bytes = u64::try_from(output_len)
-            .ok()
-            .and_then(|len| len.checked_mul(4))
-            .ok_or_else(|| Error::Rtp("resampled PCM byte length overflow".into()))?;
-        copies
-            .materialize(CopyReason::VecMaterialization, bytes, generate)
-            .map_err(|error| Error::Rtp(error.to_string()))?
-    } else {
-        generate()
-    };
-    Ok(output.into())
+/// Mono audio of an output, frame by frame.
+fn mixed(samples: &[f32], channels: usize) -> impl Iterator<Item = f32> + '_ {
+    samples
+        .chunks_exact(channels)
+        .map(move |frame| frame.iter().sum::<f32>() / channels as f32)
 }
 
 impl RtpPortLease {

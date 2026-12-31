@@ -20,6 +20,7 @@ pub mod jitter;
 pub mod media_loop;
 pub mod metrics;
 pub mod plugin;
+mod resample;
 pub mod rtp;
 mod rtp_source;
 pub mod sdp;
