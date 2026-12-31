@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use build_disk::clean::Plan;
+use build_disk::clean::{plan, Plan};
 use build_disk::install::{add_profile, remove_profile, Machine};
 use build_disk::settings::{scheduled_run, Settings};
 
@@ -98,6 +98,14 @@ fn overfull(ask: bool) -> (tempfile::TempDir, std::path::PathBuf, std::path::Pat
     (dir, state, target.join("debug"))
 }
 
+/// What the runs so far logged, and what a new plan would say and why.
+fn explain(state: &std::path::Path) -> String {
+    let log = fs::read_to_string(state.join("clean.log")).unwrap_or_default();
+    let settings = Settings::load(state).unwrap();
+    let now = plan(&settings.roots, &settings.limits());
+    format!("log:\n{log}\nplan now: {now:#?}")
+}
+
 #[test]
 fn a_scheduled_run_removes_only_after_a_yes() {
     let (_guard, state, debug) = overfull(true);
@@ -105,7 +113,7 @@ fn a_scheduled_run_removes_only_after_a_yes() {
     let answer = |a: Option<bool>| {
         let asked = &asked;
         move |plan: &Plan| {
-            assert_eq!(plan.remove.len(), 1);
+            assert_eq!(plan.remove.len(), 1, "{plan:#?}");
             asked.set(asked.get() + 1);
             a
         }
@@ -116,11 +124,12 @@ fn a_scheduled_run_removes_only_after_a_yes() {
     assert!(scheduled_run(&state, &answer(Some(true)))
         .unwrap()
         .is_none());
-    assert!(debug.exists() && asked.get() == 2);
+    assert!(debug.exists(), "{}", explain(&state));
+    assert_eq!(asked.get(), 2, "{}", explain(&state));
 
     fs::remove_file(state.join("refused")).unwrap();
     scheduled_run(&state, &answer(Some(true))).unwrap();
-    assert!(!debug.exists());
+    assert!(!debug.exists(), "{}", explain(&state));
     let log = fs::read_to_string(state.join("clean.log")).unwrap();
     assert!(
         log.contains("not agreed to") && log.contains("freed"),
@@ -132,7 +141,7 @@ fn a_scheduled_run_removes_only_after_a_yes() {
 fn an_unattended_run_does_not_ask() {
     let (_guard, state, debug) = overfull(false);
     scheduled_run(&state, &|_| panic!("asked")).unwrap();
-    assert!(!debug.exists());
+    assert!(!debug.exists(), "{}", explain(&state));
 }
 
 #[test]

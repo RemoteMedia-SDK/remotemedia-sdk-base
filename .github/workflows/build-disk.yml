@@ -26,6 +26,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
-      - run: cargo build --locked --release
+      - run: cargo install --locked --path .
       # Shows every change an installation would make, and makes none.
-      - run: cargo run --locked --release --bin build-disk -- install --dry-run
+      - run: build-disk install --dry-run
+      - name: Install, run the scheduled task, uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/installation.ps1
