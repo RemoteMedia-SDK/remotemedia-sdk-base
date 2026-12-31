@@ -34,6 +34,7 @@ use crate::rtp::{
 };
 use crate::rtp_source::{Admission, RtpSource, StreamProof, TrustedSources};
 use crate::session::ParticipantRole;
+use crate::srtp::{MediaSecurity, SrtpKeys};
 use crate::tap::TapSender;
 use crate::transport::AcceptedCall;
 use crate::{AudioCodec, Result};
@@ -106,6 +107,8 @@ pub(crate) enum MediaUpdate {
         payload_type: u8,
         codec_map: CodecMap,
         telephone_event: Option<u8>,
+        /// `None`: plain RTP.
+        srtp: Option<SrtpKeys>,
         /// False while the caller has the call on hold.
         send: bool,
     },
@@ -270,6 +273,7 @@ pub struct CallMedia {
     /// Addresses the caller's RTP may come from besides `remote_rtp_addr`.
     /// `None`: the first source is believed.
     pub trusted_sources: Option<TrustedSources>,
+    pub(crate) security: MediaSecurity,
     pub(crate) counters: Arc<CallCounters>,
     pub(crate) tap: Option<TapSender>,
     pub(crate) notices: Option<mpsc::UnboundedSender<MediaNotice>>,
@@ -347,6 +351,7 @@ impl CallMedia {
             media_timeout: None,
             max_queued: DEFAULT_MAX_QUEUED,
             trusted_sources: None,
+            security: MediaSecurity::Plain,
             counters: Arc::default(),
             tap: None,
             notices: None,
@@ -386,6 +391,7 @@ impl CallMedia {
             media_timeout: None,
             max_queued: DEFAULT_MAX_QUEUED,
             trusted_sources: None,
+            security: MediaSecurity::Plain,
             counters: Arc::default(),
             tap: None,
             notices: None,
@@ -575,8 +581,13 @@ impl RunningCall {
                 payload_type,
                 codec_map,
                 telephone_event,
+                srtp,
                 send,
             } => {
+                if let Err(error) = self.media.security.agree(srtp) {
+                    warn!("call {}: {}", self.media.call_id, error);
+                    return;
+                }
                 let outbound = &mut self.media.sender.outbound;
                 if let Err(error) = outbound.switch_codec(codec, payload_type) {
                     warn!("call {}: {}", self.media.call_id, error);
@@ -642,7 +653,10 @@ impl RunningCall {
     }
 
     async fn send(&mut self, now: Instant) {
-        let destination = self.source.destination().filter(|_| self.sending);
+        let destination = self
+            .source
+            .destination()
+            .filter(|_| self.sending && !matches!(self.media.security, MediaSecurity::AwaitingKey));
         let Some(destination) = destination else {
             // Nobody to send to: agent audio waits until there is.
             self.media.sender.outbound.skip_frames(1);
@@ -676,6 +690,14 @@ impl RunningCall {
                 .serialize(&packet)
                 .map_err(|error| warn!("RTP output rejected for {}: {error}", sender.member))
                 .ok()?;
+            let datagram = match &mut self.media.security {
+                MediaSecurity::Plain => datagram,
+                MediaSecurity::AwaitingKey => return None,
+                MediaSecurity::Srtp(srtp) => srtp
+                    .protect(&datagram)
+                    .map_err(|error| warn!("RTP output of {}: {error}", sender.member))
+                    .ok()?,
+            };
             Some((datagram, packet.payload.len()))
         });
         if let Some((datagram, payload)) = datagram {
@@ -712,9 +734,16 @@ impl RunningCall {
     fn receive_datagram(&mut self, datagram: Vec<u8>, source: SocketAddr) {
         let now = Instant::now();
         let counters = Arc::clone(&self.media.counters);
-        let packet = match RtpPacket::parse_owned(datagram.into()) {
-            Ok(packet) if self.media.inbound.recognizes(&packet.info) => packet,
-            // RTCP on the RTP port, a codec never agreed on, or no RTP.
+        let datagram = match &mut self.media.security {
+            MediaSecurity::Plain => Some(datagram),
+            MediaSecurity::AwaitingKey => None,
+            MediaSecurity::Srtp(srtp) => srtp.unprotect(datagram),
+        };
+        let packet = datagram.map(|datagram| RtpPacket::parse_owned(datagram.into()));
+        let packet = match packet {
+            Some(Ok(packet)) if self.media.inbound.recognizes(&packet.info) => packet,
+            // RTCP on the RTP port, a codec never agreed on, no RTP, or not
+            // encrypted by the caller.
             _ => {
                 CallCounters::add(&counters.rejected, 1);
                 return;

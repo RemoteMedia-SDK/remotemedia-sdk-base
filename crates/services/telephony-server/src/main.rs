@@ -6,7 +6,9 @@
 use clap::Parser;
 use remotemedia_core::manifest;
 use remotemedia_core::transport::PipelineExecutor;
-use remotemedia_telephony::{SipAccessMode, SipServer, TelephonyTransportConfig};
+use remotemedia_telephony::{
+    Encryption, SipAccessMode, SipServer, SipTlsConfig, TelephonyTransportConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,20 +78,24 @@ struct Args {
     #[arg(long)]
     max_active_calls: Option<u32>,
 
-    /// Future TLS/SRTP placeholder: certificate path
+    /// Certificate chain (PEM) for SIP over TLS
     #[arg(long)]
     tls_cert_path: Option<String>,
 
-    /// Future TLS/SRTP placeholder: private key path
+    /// Private key (PEM) of the certificate
     #[arg(long)]
     tls_key_path: Option<String>,
 
-    /// Future TLS/SRTP placeholder: enable SRTP
+    /// Address for SIP over TLS (0.0.0.0:5061 by default)
     #[arg(long)]
-    enable_srtp: Option<bool>,
+    tls_bind_address: Option<String>,
+
+    /// Refuse every call that is not encrypted: SIP over TLS and SRTP
+    #[arg(long)]
+    require_encryption: bool,
 }
 
-/// Server configuration structure including future-compatible TLS/SRTP placeholders.
+/// Server configuration structure.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     /// Optional path to pipeline manifest file
@@ -99,14 +105,44 @@ pub struct ServerConfig {
     #[serde(default)]
     pub telephony: TelephonyTransportConfig,
 
-    /// Future TLS/SRTP certificate path
+    /// Certificate chain for SIP over TLS; the same as `telephony.tls.cert_path`
     pub tls_cert_path: Option<String>,
 
-    /// Future TLS/SRTP private key path
+    /// Its private key; the same as `telephony.tls.key_path`
     pub tls_key_path: Option<String>,
 
-    /// Future SRTP enable flag
+    /// Refuse calls that are not encrypted; the same as
+    /// `telephony.encryption = "required"`
     pub enable_srtp: Option<bool>,
+}
+
+impl ServerConfig {
+    /// Bring the short names for encryption into the transport's settings.
+    fn apply_encryption(&mut self) -> Result<(), String> {
+        match (self.tls_cert_path.take(), self.tls_key_path.take()) {
+            (Some(cert_path), Some(key_path)) => {
+                let named = SipTlsConfig::new(cert_path, key_path);
+                self.telephony.tls = Some(match self.telephony.tls.take() {
+                    Some(tls) => SipTlsConfig {
+                        cert_path: named.cert_path,
+                        key_path: named.key_path,
+                        ..tls
+                    },
+                    None => named,
+                });
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "Both tls_cert_path and tls_key_path must be provided if one is set".into(),
+                )
+            }
+        }
+        if self.enable_srtp.take().unwrap_or(false) {
+            self.telephony.encryption = Encryption::Required;
+        }
+        Ok(())
+    }
 }
 
 impl Default for ServerConfig {
@@ -150,19 +186,6 @@ fn validate_config(config: &ServerConfig) -> Result<(), String> {
         if addr.trim().is_empty() {
             return Err("advertised_media_address must not be empty when set".to_string());
         }
-    }
-
-    // 3. Validate future TLS/SRTP placeholders
-    if (config.tls_cert_path.is_some() && config.tls_key_path.is_none())
-        || (config.tls_cert_path.is_none() && config.tls_key_path.is_some())
-    {
-        return Err(
-            "Both tls_cert_path and tls_key_path must be provided if one is set".to_string(),
-        );
-    }
-
-    if config.enable_srtp.unwrap_or(false) && config.tls_cert_path.is_none() {
-        return Err("SRTP is enabled but no TLS cert/key is provided".to_string());
     }
 
     Ok(())
@@ -286,8 +309,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(key) = args.tls_key_path {
             config.tls_key_path = Some(key);
         }
-        if let Some(srtp) = args.enable_srtp {
-            config.enable_srtp = Some(srtp);
+        if args.require_encryption {
+            config.enable_srtp = Some(true);
+        }
+        config.apply_encryption()?;
+        if let Some(addr) = args.tls_bind_address {
+            let tls = config.telephony.tls.as_mut();
+            tls.ok_or("--tls-bind-address needs a TLS certificate and key")?
+                .bind_address = addr;
         }
 
         // Validate final merged configuration
@@ -322,6 +351,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Ready to accept telephony calls on UDP address {}",
             server.local_addr()
         );
+        if let Some(addr) = server.tls_addr() {
+            info!("Ready to accept telephony calls over TLS on {addr}");
+        }
 
         tokio::select! {
             _ = wait_for_shutdown() => {}
@@ -362,15 +394,43 @@ mod tests {
         config.telephony.sip_bind_address = "127.0.0.1:5060".to_string();
         assert!(validate_config(&config).is_ok());
 
-        // Validate TLS placeholders
-        config.tls_cert_path = Some("/path/to/cert".to_string());
-        assert!(validate_config(&config).is_err()); // Key is missing
-
-        config.tls_key_path = Some("/path/to/key".to_string());
-        assert!(validate_config(&config).is_ok()); // Both set
-
         config.enable_srtp = Some(true);
+        config.apply_encryption().unwrap();
+        assert!(validate_config(&config).is_err()); // Required, but no TLS
+
+        config.tls_cert_path = Some("/path/to/cert".to_string());
+        assert!(config.apply_encryption().is_err()); // Key is missing
+
+        config.tls_cert_path = Some("/path/to/cert".to_string());
+        config.tls_key_path = Some("/path/to/key".to_string());
+        config.apply_encryption().unwrap();
         assert!(validate_config(&config).is_ok());
+        assert_eq!(config.telephony.encryption, Encryption::Required);
+    }
+
+    #[test]
+    fn encryption_in_the_config_file() {
+        let mut config: ServerConfig = toml::from_str(
+            r#"
+            tls_cert_path = "new.pem"
+            tls_key_path = "new.key"
+            [telephony.tls]
+            bind_address = "127.0.0.1:5061"
+            cert_path = "old.pem"
+            key_path = "old.key"
+            [[telephony.trunks]]
+            peers = ["192.0.2.0/24"]
+            encryption = "required"
+            "#,
+        )
+        .unwrap();
+        config.apply_encryption().unwrap();
+        validate_config(&config).unwrap();
+        let tls = config.telephony.tls.unwrap();
+        assert_eq!(tls.bind_address, "127.0.0.1:5061");
+        assert_eq!(tls.cert_path, "new.pem");
+        assert_eq!(config.telephony.encryption, Encryption::Optional);
+        assert_eq!(config.telephony.trunks[0].encryption, Encryption::Required);
     }
 
     #[test]

@@ -29,14 +29,18 @@ pub mod session;
 pub mod sip;
 mod sip_message;
 pub mod siprec;
+pub mod srtp;
 pub mod tap;
+mod tls;
 pub mod transport;
 
-pub use call::{ActiveCall, AnswerProof, CallEvent, CallHandle, CallInfo, CallReport, EndCause};
+pub use call::{
+    ActiveCall, AnswerProof, CallEncryption, CallEvent, CallHandle, CallInfo, CallReport, EndCause,
+};
 pub use call_stream::SessionScope;
 pub use config::{
-    AudioCodec, ConferenceConfig, HermesToolConfig, JitterConfig, SipAccessMode,
-    SipRateLimitConfig, TelephonyTransportConfig,
+    AudioCodec, ConferenceConfig, Encryption, HermesToolConfig, JitterConfig, SipAccessMode,
+    SipRateLimitConfig, SipTlsConfig, TelephonyTransportConfig, TrunkConfig,
 };
 pub use error::{Error, Result};
 pub use hermes::{CallControlCommand, HermesToolState, TelephonyHermesEvent};

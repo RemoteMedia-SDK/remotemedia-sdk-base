@@ -27,10 +27,13 @@
 //! with the response they already got, `200 OK` repeated until the caller's
 //! ACK, CANCEL, BYE in both directions, hold and other changes by re-INVITE
 //! or UPDATE, OPTIONS, and `503` when full or draining so that a carrier
-//! tries the next server. SIP over UDP, RFC 3261, answering side only.
+//! tries the next server. SIP over UDP and TLS, RFC 3261, answering side
+//! only; audio as RTP or, if the caller offers it, as SRTP.
 
-use crate::access::{parse_ranges, AccessControl};
-use crate::call::{ActiveCall, AnswerProof, Call, CallEvent, CallInfo, EndCause, Moment};
+use crate::access::{parse_ranges, AccessControl, EncryptionRules};
+use crate::call::{
+    ActiveCall, AnswerProof, Call, CallEncryption, CallEvent, CallInfo, EndCause, Moment,
+};
 use crate::call_stream::{self, SessionFlushes, SessionScope};
 use crate::codec::CodecMap;
 use crate::dtmf;
@@ -38,10 +41,12 @@ use crate::media_loop::{CallAudioSender, CallMedia, MediaEnd, MediaNotice, Media
 use crate::metrics::CallCounters;
 use crate::rtp::{RtpMediaSession, RtpOutboundMediaSession, RtpPortAllocator};
 use crate::rtp_source::TrustedSources;
-use crate::sdp::{parse_audio_offer, LocalAudio, MediaDirection, SdpAudioOffer};
+use crate::sdp::{parse_secure_audio_offer, LocalAudio, MediaDirection, SdpAudioOffer};
 use crate::session::{metadata_keys, ParticipantRole};
 use crate::sip_message::{self as sip, SipMessage, StartLine};
+use crate::srtp::{MediaSecurity, SdesKey, Srtp, SrtpKeys, SrtpSuite};
 use crate::tap::TapSender;
+use crate::tls::{self, Connection, Received, TlsEndpoint};
 use crate::{AudioCodec, Error, Result, TelephonyTransportConfig};
 use ipnet::IpNet;
 use remotemedia_core::manifest::Manifest;
@@ -97,6 +102,10 @@ pub struct AcceptOptions {
     pub max_duration: Option<Duration>,
     /// Provide both directions of the audio ([`ActiveCall::take_tap`]).
     pub tap: bool,
+    /// Refuse the call unless it is encrypted (SIP over TLS and SRTP), also
+    /// where the configuration does not ask for it: for hosts that know the
+    /// trunk by the number called.
+    pub require_encryption: bool,
 }
 
 impl AcceptOptions {
@@ -108,11 +117,12 @@ impl AcceptOptions {
             session: SessionScope::Private,
             max_duration: None,
             tap: false,
+            require_encryption: false,
         }
     }
 }
 
-/// A SIP server on one UDP address. Clones are the same server; it stops
+/// A SIP server on one UDP address and, if configured, one for TLS. Clones are the same server; it stops
 /// receiving when the last is dropped. Use [`Self::shutdown`] to end calls
 /// properly first.
 #[derive(Clone)]
@@ -134,6 +144,8 @@ struct Inner {
     executor: Arc<PipelineExecutor>,
     socket: UdpSocket,
     local_addr: SocketAddr,
+    tls: Option<Arc<TlsEndpoint>>,
+    encryption: EncryptionRules,
     access: AccessControl,
     trusted_ranges: Vec<IpNet>,
     rtp_ports: RtpPortAllocator,
@@ -157,9 +169,29 @@ struct State {
     dialogs: HashMap<DialogId, Arc<Dialog>>,
 }
 
+/// How somebody is reached.
+#[derive(Clone)]
+enum Path {
+    Udp(SocketAddr),
+    Tls(Arc<Connection>),
+}
+
+impl Path {
+    fn addr(&self) -> SocketAddr {
+        match self {
+            Self::Udp(addr) => *addr,
+            Self::Tls(connection) => connection.peer,
+        }
+    }
+
+    fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+}
+
 /// A request received and what it was answered with.
 struct Transaction {
-    destination: SocketAddr,
+    destination: Path,
     /// The last response, sent again when the request is repeated.
     response: Option<Arc<str>>,
     /// When it is forgotten; `None` while undecided.
@@ -192,7 +224,7 @@ struct Request {
     uri: String,
     peer: SocketAddr,
     /// Where responses go.
-    destination: SocketAddr,
+    destination: Path,
     /// The top Via as responses carry it.
     via: String,
     key: String,
@@ -205,6 +237,91 @@ struct Agreed {
     payload_type: u8,
     codec_map: CodecMap,
     telephone_event: Option<u8>,
+    security: Security,
+}
+
+/// How the audio of a call is protected, as far as that is agreed.
+#[derive(Debug, Clone)]
+enum Security {
+    Plain,
+    /// Ours to choose from; the caller's comes with its answer.
+    Offered(Vec<SdesKey>),
+    Srtp(SrtpKeys),
+}
+
+impl Security {
+    fn offer() -> Self {
+        Self::Offered(
+            (1..)
+                .zip(SrtpSuite::ALL)
+                .map(|(tag, suite)| SdesKey::generate(tag, suite))
+                .collect(),
+        )
+    }
+
+    /// What `theirs`, an answer to ours or an offer, makes of it. `None` if
+    /// they do not fit: above all, what was encrypted never becomes plain.
+    fn agree(current: Option<&Self>, theirs: &SdpAudioOffer, is_answer: bool) -> Option<Self> {
+        let current = current.unwrap_or(&Self::Plain);
+        if theirs.is_plain_rtp() {
+            return matches!(current, Self::Plain).then_some(Self::Plain);
+        }
+        if !theirs.is_srtp() {
+            return None;
+        }
+        let first = theirs.crypto.first()?;
+        let (ours, theirs) = match current {
+            Self::Offered(offered) if is_answer => {
+                let chosen = |ours: &&SdesKey| ours.tag == first.tag && ours.suite == first.suite;
+                (offered.iter().find(chosen)?.clone(), first)
+            }
+            Self::Srtp(keys) if is_answer => (
+                keys.ours.clone(),
+                (first.suite == keys.ours.suite).then_some(first)?,
+            ),
+            Self::Offered(_) => return None,
+            Self::Plain if is_answer => return None,
+            Self::Plain => (SdesKey::generate(first.tag, first.suite), first),
+            // The same key again: ours stays too, and so does the count of
+            // packets that belongs to them.
+            Self::Srtp(keys) => match theirs.crypto.iter().find(|key| key.is_same(&keys.theirs)) {
+                Some(same) => {
+                    let mut ours = keys.ours.clone();
+                    ours.tag = same.tag;
+                    (ours, same)
+                }
+                None => (SdesKey::generate(first.tag, first.suite), first),
+            },
+        };
+        Some(Self::Srtp(SrtpKeys {
+            ours,
+            theirs: theirs.clone(),
+        }))
+    }
+
+    /// Our `a=crypto` lines.
+    fn ours(&self) -> Vec<SdesKey> {
+        match self {
+            Self::Plain => Vec::new(),
+            Self::Offered(keys) => keys.clone(),
+            Self::Srtp(keys) => vec![keys.ours.clone()],
+        }
+    }
+
+    fn keys(&self) -> Option<SrtpKeys> {
+        match self {
+            Self::Srtp(keys) => Some(keys.clone()),
+            Self::Plain | Self::Offered(_) => None,
+        }
+    }
+
+    fn media(&self) -> Result<MediaSecurity> {
+        Ok(match self {
+            Self::Plain => MediaSecurity::Plain,
+            Self::Offered(_) => MediaSecurity::AwaitingKey,
+            Self::Srtp(keys) => MediaSecurity::Srtp(Box::new(Srtp::new(keys.clone())?)),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -223,9 +340,13 @@ struct Dialog {
     remote: String,
     /// Host and port we are reached at.
     host: String,
-    /// In the Contact of our 200 and nowhere before it, so whoever sends
-    /// requests there has our answer.
+    /// The Contact of our 200.
+    contact: String,
+    /// In that Contact and nowhere before it, so whoever sends requests
+    /// there has our answer.
     token: String,
+    /// The call came over TLS and is not for anybody else to see or change.
+    tls: bool,
     /// Our tag was given out with a `180` already and proves nothing alone.
     rang: bool,
     call: Arc<Call>,
@@ -238,7 +359,8 @@ struct DialogState {
     route_set: Vec<String>,
     remote_cseq: u32,
     local_cseq: u32,
-    peer: SocketAddr,
+    /// Where the caller's last request came from.
+    peer: Path,
     /// Our side of the media as last described.
     audio: LocalAudio,
     agreed: Agreed,
@@ -273,8 +395,17 @@ impl SipServer {
         let socket = UdpSocket::bind(&config.sip_bind_address).await?;
         let local_addr = socket.local_addr()?;
         let (new_calls, calls) = mpsc::channel(config.max_active_calls as usize);
+        let (stop, stopped) = watch::channel(false);
+        let (received, connections) = mpsc::channel(256);
+        let tls = match &config.tls {
+            Some(tls) => Some(Arc::new(
+                TlsEndpoint::bind(tls, received, stopped.clone()).await?,
+            )),
+            None => None,
+        };
         let inner = Arc::new(Inner {
             access: AccessControl::new(&config),
+            encryption: EncryptionRules::new(&config)?,
             trusted_ranges: parse_ranges(&config.trusted_media_peers)?,
             rtp_ports: RtpPortAllocator::new(config.rtp_port_start, config.rtp_port_end)?
                 .with_bind_ip(local_addr.ip()),
@@ -283,13 +414,18 @@ impl SipServer {
             executor,
             socket,
             local_addr,
+            tls,
             draining: AtomicBool::new(false),
             state: Mutex::default(),
             new_calls: Mutex::new(Some(new_calls)),
             calls: tokio::sync::Mutex::new(calls),
         });
-        let (stop, stopped) = watch::channel(false);
-        tokio::spawn(Arc::clone(&inner).receive_loop(stopped));
+        if let Some(tls) = &inner.tls {
+            let access = Arc::clone(&inner);
+            let allowed = move |peer| access.access.allows(peer);
+            tokio::spawn(Arc::clone(tls).accept_loop(allowed));
+        }
+        tokio::spawn(Arc::clone(&inner).receive_loop(connections, stopped));
         Ok(Self {
             inner,
             _running: Arc::new(StopOnDrop(stop)),
@@ -299,6 +435,11 @@ impl SipServer {
     /// The address SIP is received at.
     pub fn local_addr(&self) -> SocketAddr {
         self.inner.local_addr
+    }
+
+    /// The address SIP over TLS is received at.
+    pub fn tls_addr(&self) -> Option<SocketAddr> {
+        self.inner.tls.as_ref().map(|tls| tls.local_addr)
     }
 
     /// The next new call. It has been told `100 Trying`; decide in a task of
@@ -394,7 +535,7 @@ impl IncomingCall {
             &self.invite.request,
             180,
             &self.invite.local_tag,
-            &[self.inner.contact_header(self.invite.request.peer)],
+            &[self.inner.contact_header(&self.invite.request)],
             None,
         );
         let undecided = self
@@ -406,7 +547,7 @@ impl IncomingCall {
             .map(|transaction| transaction.response = Some(Arc::clone(&response)));
         if undecided.is_some() {
             self.inner
-                .send(&response, self.invite.request.destination)
+                .send(&response, &self.invite.request.destination)
                 .await;
         }
     }
@@ -447,9 +588,25 @@ impl IncomingCall {
     /// caller hears it.
     ///
     /// Fails with [`Error::CallCancelled`] if the caller gave up meanwhile.
-    /// After any other error the caller has been told `503`.
+    /// With [`Error::EncryptionRequired`] it has been told `403` (SIP was not
+    /// encrypted) or `488` (the audio), after any other error `503`.
     pub async fn accept(mut self, options: AcceptOptions) -> Result<ActiveCall> {
         self.decided = true;
+        if options.require_encryption {
+            let plain_media = matches!(self.invite.agreed.security, Security::Plain);
+            let status = match self.info.encryption.signalling {
+                false => Some(403),
+                // Without an offer of the caller, ours will ask for SRTP.
+                true if plain_media && self.invite.offer.is_some() => Some(488),
+                true => None,
+            };
+            if let Some(status) = status {
+                self.inner
+                    .refuse(&self.invite, status, sip::reason_phrase(status), None)
+                    .await;
+                return Err(Error::EncryptionRequired);
+            }
+        }
         let mut cancelled = self.invite.cancelled.subscribe();
         // On a task of its own: a cancelled call must not stop the engine
         // half way through building a session. The session then ends as its
@@ -500,6 +657,7 @@ struct OpenedCall {
     media: CallMedia,
     notices: mpsc::UnboundedReceiver<MediaNotice>,
     audio: LocalAudio,
+    agreed: Agreed,
     max_duration: Option<Duration>,
 }
 
@@ -535,7 +693,11 @@ impl Inner {
         self.new_calls.lock().map_or(true, |tx| tx.is_none())
     }
 
-    async fn receive_loop(self: Arc<Self>, mut stopped: watch::Receiver<bool>) {
+    async fn receive_loop(
+        self: Arc<Self>,
+        mut connections: mpsc::Receiver<Received>,
+        mut stopped: watch::Receiver<bool>,
+    ) {
         let mut buf = vec![0_u8; self.config.max_sip_datagram_bytes];
         let mut housekeeping = tokio::time::interval(Duration::from_secs(1));
         housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -544,10 +706,13 @@ impl Inner {
                 _ = until(&mut stopped, |stopped| *stopped) => return,
                 _ = housekeeping.tick() => self.forget_old_transactions().await,
                 received = self.socket.recv_from(&mut buf) => match received {
-                    Ok((len, peer)) => self.receive(&buf[..len], peer).await,
+                    Ok((len, peer)) => self.receive(&buf[..len], Path::Udp(peer)).await,
                     // A port-unreachable for something we sent.
                     Err(error) => debug!("SIP receive: {error}"),
                 },
+                Some((message, connection)) = connections.recv() => {
+                    self.receive(&message, Path::Tls(connection)).await;
+                }
             }
         }
     }
@@ -586,17 +751,27 @@ impl Inner {
         }
     }
 
-    async fn send(&self, message: &str, to: SocketAddr) {
-        if let Err(error) = self.socket.send_to(message.as_bytes(), to).await {
-            debug!("SIP send to {to}: {error}");
+    async fn send(&self, message: &str, to: &Path) {
+        match to {
+            Path::Udp(addr) => {
+                if let Err(error) = self.socket.send_to(message.as_bytes(), addr).await {
+                    debug!("SIP send to {addr}: {error}");
+                }
+            }
+            Path::Tls(connection) => {
+                if !connection.send(message) {
+                    debug!("the TLS connection of {} is closed", connection.peer);
+                }
+            }
         }
     }
 
-    async fn receive(self: &Arc<Self>, datagram: &[u8], peer: SocketAddr) {
+    async fn receive(self: &Arc<Self>, datagram: &[u8], from: Path) {
+        let peer = from.addr();
         if datagram.iter().all(u8::is_ascii_whitespace) {
             // A keep-alive (RFC 5626); the double one wants an echo.
             if datagram == b"\r\n\r\n" {
-                self.send("\r\n", peer).await;
+                self.send("\r\n", &from).await;
             }
             return;
         }
@@ -614,7 +789,11 @@ impl Inner {
                 return;
             }
         };
-        let (destination, via) = sip::response_route(message.top_via(), peer);
+        let (reply_to, via) = sip::response_route(message.top_via(), peer);
+        let destination = match from {
+            Path::Udp(_) => Path::Udp(reply_to),
+            connection => connection,
+        };
         let request = Request {
             key: transaction_key(&message, &method),
             message,
@@ -627,7 +806,7 @@ impl Inner {
         if !self.access.allows(peer) {
             if request.method != "ACK" {
                 let response = self.answer(&request, 403, &stateless_tag(&request), &[], None);
-                self.send(&response, destination).await;
+                self.send(&response, &request.destination).await;
             }
             return;
         }
@@ -646,15 +825,17 @@ impl Inner {
                 warn!("too many SIP transactions, request ignored");
                 return;
             }
-            state
-                .transactions
-                .get(&request.key)
-                .map(|transaction| (transaction.response.clone(), transaction.destination))
+            state.transactions.get(&request.key).map(|transaction| {
+                (
+                    transaction.response.clone(),
+                    transaction.destination.clone(),
+                )
+            })
         };
         if let Some((response, destination)) = known {
             // Repeated because our response was lost or is late.
             if let Some(response) = response {
-                self.send(&response, destination).await;
+                self.send(&response, &destination).await;
             }
             return;
         }
@@ -781,13 +962,13 @@ impl Inner {
         self.state().transactions.insert(
             request.key.clone(),
             Transaction {
-                destination: request.destination,
+                destination: request.destination.clone(),
                 response: Some(Arc::clone(&response)),
                 expires: Some(Instant::now() + TRANSACTION_TIME),
                 invite: None,
             },
         );
-        self.send(&response, request.destination).await;
+        self.send(&response, &request.destination).await;
     }
 
     /// The final response to a new call's INVITE. False if it already has
@@ -828,9 +1009,16 @@ impl Inner {
             "call {} refused: {status}",
             invite.request.message.call_id()
         );
-        let destination = invite.request.destination;
-        self.send(&response, destination).await;
-        self.repeat_until(response, destination, invite.acked.subscribe(), || {});
+        self.send_refusal(invite, response).await;
+    }
+
+    /// Send a refusal until it is acknowledged, or once if it cannot be lost.
+    async fn send_refusal(self: &Arc<Self>, invite: &Invite, response: Arc<str>) {
+        let destination = invite.request.destination.clone();
+        self.send(&response, &destination).await;
+        if !destination.is_tls() {
+            self.repeat_until(response, destination, invite.acked.subscribe(), || {});
+        }
     }
 
     /// Repeat a final response to an INVITE until its ACK. `given_up` runs
@@ -838,7 +1026,7 @@ impl Inner {
     fn repeat_until(
         self: &Arc<Self>,
         response: Arc<str>,
-        destination: SocketAddr,
+        destination: Path,
         mut acked: watch::Receiver<bool>,
         given_up: impl FnOnce() + Send + 'static,
     ) {
@@ -854,7 +1042,7 @@ impl Inner {
                 if Instant::now() >= give_up_at {
                     return given_up();
                 }
-                inner.send(&response, destination).await;
+                inner.send(&response, &destination).await;
                 wait = (wait * 2).min(T2);
             }
         });
@@ -885,13 +1073,20 @@ impl Inner {
         {
             return self.refuse_early(request, 503, &[]).await;
         }
+        let encrypted = request.destination.is_tls();
+        let must_encrypt = self.encryption.required(request.peer.ip());
+        if !encrypted && (must_encrypt || sip::is_sips(&request.uri)) {
+            warn!("call {} came without TLS", message.call_id());
+            return self.refuse_early(request, 403, &[]).await;
+        }
         let mut required = message.list("require");
         required.retain(|option| !option.eq_ignore_ascii_case("timer"));
         if !required.is_empty() {
             let unsupported = [("Unsupported", required.join(", "))];
             return self.refuse_early(request, 420, &unsupported).await;
         }
-        let offer = match sdp_body(message).map(|sdp| sdp.map(|sdp| parse_audio_offer(&sdp))) {
+        let offer = match sdp_body(message).map(|sdp| sdp.map(|sdp| parse_secure_audio_offer(&sdp)))
+        {
             Ok(None) => None,
             Ok(Some(Ok(offer))) => Some(offer),
             Ok(Some(Err(error))) => {
@@ -901,12 +1096,16 @@ impl Inner {
             Err(status) => return self.refuse_early(request, status, &[]).await,
         };
         let agreed = match &offer {
-            Some(offer) => self.agree(offer, None),
-            None => Some(self.our_offer()),
+            Some(offer) => self.agree(offer, None, false),
+            None => Some(self.our_offer(must_encrypt)),
         };
         let Some(agreed) = agreed else {
             return self.refuse_early(request, 488, &[]).await;
         };
+        if must_encrypt && matches!(agreed.security, Security::Plain) {
+            warn!("call {} offers no SRTP", message.call_id());
+            return self.refuse_early(request, 488, &[]).await;
+        }
 
         let info = CallInfo {
             sip_call_id: message.call_id().to_string(),
@@ -917,15 +1116,18 @@ impl Inner {
             request_uri: request.uri.clone(),
             peer: request.peer,
             received_at: SystemTime::now(),
+            encryption: CallEncryption {
+                signalling: encrypted,
+                media: !matches!(agreed.security, Security::Plain),
+            },
             headers: message.headers.clone(),
         };
         let trying = self.answer(&request, 100, "", &[], None);
-        let destination = request.destination;
         let invite = self.remember_invite(request, offer, agreed, Some(Arc::clone(&trying)));
         self.state()
             .initial
             .insert(initial, invite.request.key.clone());
-        self.send(&trying, destination).await;
+        self.send(&trying, &invite.request.destination).await;
 
         let call = IncomingCall {
             inner: Arc::clone(self),
@@ -961,7 +1163,7 @@ impl Inner {
         self.state().transactions.insert(
             invite.request.key.clone(),
             Transaction {
-                destination: invite.request.destination,
+                destination: invite.request.destination.clone(),
                 response,
                 expires: None,
                 invite: Some(Arc::clone(&invite)),
@@ -978,12 +1180,10 @@ impl Inner {
         headers: &[(&str, String)],
     ) {
         info!("INVITE from {} refused: {status}", request.peer);
-        let invite = self.remember_invite(request, None, self.our_offer(), None);
+        let invite = self.remember_invite(request, None, self.our_offer(false), None);
         let response = self.answer(&invite.request, status, &invite.local_tag, headers, None);
         if self.decide(&invite, &response) {
-            let destination = invite.request.destination;
-            self.send(&response, destination).await;
-            self.repeat_until(response, destination, invite.acked.subscribe(), || {});
+            self.send_refusal(&invite, response).await;
         }
     }
 
@@ -1005,9 +1205,7 @@ impl Inner {
         if self.decide(&invite, &response) {
             info!("call {} cancelled", request.message.call_id());
             invite.cancelled.send_replace(true);
-            let destination = invite.request.destination;
-            self.send(&response, destination).await;
-            self.repeat_until(response, destination, invite.acked.subscribe(), || {});
+            self.send_refusal(&invite, response).await;
         }
     }
 
@@ -1016,10 +1214,17 @@ impl Inner {
     /// The codec both sides have: `current` if a call runs and it is still
     /// offered, else the first of ours. A running call can only change to a
     /// codec of the same rate.
-    fn agree(&self, offer: &SdpAudioOffer, current: Option<AudioCodec>) -> Option<Agreed> {
-        if !offer.is_plain_rtp() || offer.port == 0 {
+    fn agree(
+        &self,
+        offer: &SdpAudioOffer,
+        current: Option<&Agreed>,
+        is_answer: bool,
+    ) -> Option<Agreed> {
+        if offer.port == 0 {
             return None;
         }
+        let security = Security::agree(current.map(|agreed| &agreed.security), offer, is_answer)?;
+        let current = current.map(|agreed| agreed.codec);
         let ours = current
             .iter()
             .chain(self.config.codec_preferences.iter().filter(|codec| {
@@ -1045,12 +1250,13 @@ impl Inner {
             payload_type,
             codec_map,
             telephone_event: offer.telephone_event(codec.clock_rate_hz()),
+            security,
         })
     }
 
     /// What we offer when the caller leaves it to us: our G.711 codecs, or
     /// Opus if that is all there is.
-    fn our_offer(&self) -> Agreed {
+    fn our_offer(&self, encrypted: bool) -> Agreed {
         let mut codec_map = CodecMap::default();
         let codecs = self.our_codecs();
         for (codec, payload_type) in &codecs {
@@ -1062,6 +1268,11 @@ impl Inner {
             payload_type,
             codec_map,
             telephone_event: Some(OUR_TELEPHONE_EVENT),
+            security: if encrypted {
+                Security::offer()
+            } else {
+                Security::Plain
+            },
         }
     }
 
@@ -1083,12 +1294,11 @@ impl Inner {
         }
     }
 
-    /// The address we are reached at from `peer`.
-    fn own_ip(&self, peer: SocketAddr) -> String {
+    /// The address we are reached at from `peer` by what is bound to `bound`.
+    fn own_ip(&self, bound: IpAddr, peer: SocketAddr) -> String {
         if let Some(address) = &self.config.advertised_media_address {
             return address.trim().to_string();
         }
-        let bound = self.local_addr.ip();
         if !bound.is_unspecified() {
             return bound.to_string();
         }
@@ -1102,9 +1312,13 @@ impl Inner {
     }
 
     /// `host:port` of our Contact and Via.
-    fn own_host(&self, peer: SocketAddr) -> String {
-        let ip = self.own_ip(peer);
-        let port = self.local_addr.port();
+    fn own_host(&self, peer: &Path) -> String {
+        let bound = match (peer, &self.tls) {
+            (Path::Tls(_), Some(tls)) => tls.local_addr,
+            _ => self.local_addr,
+        };
+        let ip = self.own_ip(bound.ip(), peer.addr());
+        let port = bound.port();
         if ip.contains(':') {
             format!("[{ip}]:{port}")
         } else {
@@ -1112,8 +1326,20 @@ impl Inner {
         }
     }
 
-    fn contact_header(&self, peer: SocketAddr) -> (&'static str, String) {
-        ("Contact", contact("remotemedia", &self.own_host(peer)))
+    fn contact_header(&self, request: &Request) -> (&'static str, String) {
+        ("Contact", self.contact("remotemedia", request))
+    }
+
+    /// Where the sender of `request` reaches us, in the way it did now.
+    fn contact(&self, user: &str, request: &Request) -> String {
+        let host = self.own_host(&request.destination);
+        if sip::is_sips(&request.uri) {
+            format!("<sips:{user}@{host}>")
+        } else if request.destination.is_tls() {
+            format!("<sip:{user}@{host};transport=tls>")
+        } else {
+            format!("<sip:{user}@{host}>")
+        }
     }
 
     // ─── Answering ──────────────────────────────────────────────────────
@@ -1172,13 +1398,20 @@ impl Inner {
             session_flushes = Some(self.session_flushes.subscribe(control).await);
         }
 
-        let agreed = &invite.agreed;
+        let mut agreed = invite.agreed.clone();
+        if options.require_encryption
+            && invite.offer.is_none()
+            && matches!(agreed.security, Security::Plain)
+        {
+            agreed.security = Security::offer();
+        }
         let direction = invite
             .offer
             .as_ref()
             .map_or(MediaDirection::SendRecv, |offer| offer.direction.answer());
         let audio = LocalAudio {
-            address: self.own_ip(invite.request.peer),
+            // The RTP ports are bound where SIP over UDP is.
+            address: self.own_ip(self.local_addr.ip(), invite.request.peer),
             port: rtp_port.port(),
             session_id: u64::from(rand::random::<u32>()),
             version: 1,
@@ -1188,6 +1421,7 @@ impl Inner {
             },
             telephone_event: agreed.telephone_event,
             direction,
+            crypto: agreed.security.ours(),
         };
         let remote = invite.offer.as_ref().and_then(SdpAudioOffer::media_address);
 
@@ -1205,7 +1439,9 @@ impl Inner {
             agreed.codec,
             agreed.payload_type,
             rand::random(),
-            rand::random(),
+            // In the lower half, so that a receiver of SRTP that misses the
+            // first packets does not miscount (RFC 3711, section 3.3.1).
+            rand::random::<u16>() >> 1,
             rand::random(),
             FRAME_MS,
         )?
@@ -1220,6 +1456,7 @@ impl Inner {
             FRAME,
         );
         media.continuous = true;
+        media.security = agreed.security.media()?;
         media.media_timeout = Some(self.config.media_timeout_ms)
             .filter(|timeout| *timeout > 0)
             .map(|timeout| Duration::from_millis(timeout.into()));
@@ -1258,6 +1495,7 @@ impl Inner {
             media,
             notices,
             audio,
+            agreed,
             max_duration: options.max_duration,
         })
     }
@@ -1274,16 +1512,15 @@ impl Inner {
             media,
             notices,
             audio,
+            agreed,
             max_duration,
         } = opened;
         let request = &invite.request;
         let message = &request.message;
-        let host = self.own_host(request.peer);
+        let host = self.own_host(&request.destination);
         let token = random_tag();
-        let mut headers = vec![
-            ("Contact", contact(&token, &host)),
-            ("Allow", ALLOW.to_string()),
-        ];
+        let contact = self.contact(&token, request);
+        let mut headers = vec![("Contact", contact.clone()), ("Allow", ALLOW.to_string())];
         headers.extend(session_timer(message));
         let sdp = audio.describe(invite.offer.as_ref());
         let response = self.answer(request, 200, &invite.local_tag, &headers, Some(&sdp));
@@ -1304,7 +1541,9 @@ impl Inner {
             },
             local: format!("{to};tag={}", invite.local_tag),
             host,
+            contact,
             token,
+            tls: request.destination.is_tls(),
             rang: invite.rang.load(Ordering::Acquire),
             state: Mutex::new(DialogState {
                 remote_target: sip::uri(message.header("contact").unwrap_or(&from)).to_string(),
@@ -1315,9 +1554,12 @@ impl Inner {
                     .collect(),
                 remote_cseq: cseq,
                 local_cseq: 0,
-                peer: request.peer,
+                peer: match &request.destination {
+                    Path::Udp(_) => Path::Udp(request.peer),
+                    connection => connection.clone(),
+                },
                 audio,
-                agreed: invite.agreed.clone(),
+                agreed: agreed.clone(),
                 on_hold,
                 unacknowledged: Some(Unacknowledged {
                     cseq,
@@ -1344,17 +1586,21 @@ impl Inner {
         }
         if on_hold {
             // Off to a start on hold: nothing is sent until taken back.
-            let _ = call.updates.send(renegotiated(&invite.agreed, None, false));
+            let _ = call.updates.send(renegotiated(&agreed, None, false));
         }
         info!(
-            "call {} answered, {:?}, RTP port {}",
+            "call {} answered, {:?}{}, RTP port {}",
             call.call_id,
-            invite.agreed.codec,
+            agreed.codec,
+            match agreed.security {
+                Security::Plain => "",
+                _ => " encrypted",
+            },
             media.local_rtp_addr.port()
         );
-        self.send(&response, request.destination).await;
+        self.send(&response, &request.destination).await;
         let unanswered = Arc::clone(&call);
-        self.repeat_until(response, request.destination, acked, move || {
+        self.repeat_until(response, request.destination.clone(), acked, move || {
             unanswered.end(EndCause::NoAck);
         });
         let signalling = Arc::new(Signalling {
@@ -1471,6 +1717,9 @@ impl Inner {
         let Some(dialog) = self.state().dialogs.get(&id).cloned() else {
             return;
         };
+        if dialog.tls && !request.destination.is_tls() {
+            return;
+        }
         let cseq = message.cseq().map_or(0, |(number, _)| number);
         let acknowledged = {
             let mut state = dialog.state();
@@ -1488,7 +1737,7 @@ impl Inner {
             let answer = sdp_body(message)
                 .ok()
                 .flatten()
-                .and_then(|sdp| parse_audio_offer(&sdp).ok());
+                .and_then(|sdp| parse_secure_audio_offer(&sdp).ok());
             match answer {
                 Some(answer) if self.apply(&dialog, &answer, None).is_some() => {}
                 _ => dialog
@@ -1503,12 +1752,21 @@ impl Inner {
         let Some((cseq, _)) = message.cseq() else {
             return self.respond(&request, 400, &[], None).await;
         };
+        if dialog.tls && !request.destination.is_tls() {
+            // Our answer might hold keys, and the caller would not ask so.
+            return self.respond(&request, 403, &[], None).await;
+        }
         let in_order = {
             let mut state = dialog.state();
             let in_order = cseq > state.remote_cseq;
             if in_order {
                 state.remote_cseq = cseq;
-                state.peer = request.peer;
+                match &request.destination {
+                    Path::Udp(_) => state.peer = Path::Udp(request.peer),
+                    connection if dialog.tls => state.peer = connection.clone(),
+                    // Our requests go on over UDP, where this port is none.
+                    Path::Tls(_) => {}
+                }
             }
             in_order
         };
@@ -1569,7 +1827,7 @@ impl Inner {
         }
         let offer = match sdp_body(&request.message) {
             Ok(None) => None,
-            Ok(Some(sdp)) => match parse_audio_offer(&sdp) {
+            Ok(Some(sdp)) => match parse_secure_audio_offer(&sdp) {
                 Ok(offer) => Some(offer),
                 Err(_) => return self.respond(&request, 488, &[], None).await,
             },
@@ -1593,7 +1851,7 @@ impl Inner {
             dialog.state().remote_target = sip::uri(target).to_string();
         }
         let mut headers = vec![
-            ("Contact", contact(&dialog.token, &dialog.host)),
+            ("Contact", dialog.contact.clone()),
             ("Allow", ALLOW.to_string()),
         ];
         headers.extend(session_timer(&request.message));
@@ -1609,7 +1867,7 @@ impl Inner {
         let response = self.answer(&request, 200, "", &headers, sdp.as_deref());
         self.respond(&request, 200, &headers, sdp.as_deref()).await;
         let call = Arc::clone(&dialog.call);
-        self.repeat_until(response, request.destination, acked, move || {
+        self.repeat_until(response, request.destination.clone(), acked, move || {
             call.end(EndCause::Failed("a change was not acknowledged".into()));
         });
     }
@@ -1623,7 +1881,7 @@ impl Inner {
         offer: Option<&SdpAudioOffer>,
     ) -> Option<String> {
         let mut state = dialog.state();
-        let agreed = self.agree(theirs, Some(state.agreed.codec))?;
+        let agreed = self.agree(theirs, Some(&state.agreed), offer.is_none())?;
         let remote = theirs.media_address();
         let direction = match theirs.direction.answer() {
             // `c=0.0.0.0` is the old way to say hold.
@@ -1635,6 +1893,7 @@ impl Inner {
             codecs: vec![(agreed.codec, agreed.payload_type)],
             telephone_event: agreed.telephone_event,
             direction,
+            crypto: agreed.security.ours(),
             ..state.audio.clone()
         };
         if audio != state.audio {
@@ -1670,36 +1929,17 @@ impl Inner {
     async fn request(&self, dialog: &Dialog, method: &str, headers: &str) -> Option<u16> {
         let branch = format!("z9hG4bK{}", uuid::Uuid::new_v4().simple());
         let (message, next_hop, peer) = dialog.write_request(method, headers, &branch);
-        let mut destination = resolve(&next_hop).await.unwrap_or(peer);
-        if is_private(destination.ip()) && !is_private(peer.ip()) {
-            // The caller named an address behind its NAT.
-            destination = peer;
-        }
-
         let (responses, mut waiting) = mpsc::unbounded_channel();
         self.state().requests.insert(branch.clone(), responses);
-        let give_up_at = tokio::time::Instant::now() + TRANSACTION_TIME;
-        let (mut wait, mut sent) = (T1, 0);
-        let status = loop {
-            self.send(&message, destination).await;
-            sent += 1;
-            if sent > 3 && peer != destination {
-                // Nobody there: also try where the caller's requests come from.
-                self.send(&message, peer).await;
+        let status = match peer {
+            Path::Udp(peer) => {
+                self.request_over_udp(&message, &next_hop, peer, &mut waiting)
+                    .await
             }
-            let again_at = (tokio::time::Instant::now() + wait).min(give_up_at);
-            let status = loop {
-                match tokio::time::timeout_at(again_at, waiting.recv()).await {
-                    Ok(Some(status)) if status >= 200 => break Some(status),
-                    // Heard: no hurry any more.
-                    Ok(Some(_)) => wait = T2,
-                    Ok(None) | Err(_) => break None,
-                }
-            };
-            if status.is_some() || tokio::time::Instant::now() >= give_up_at {
-                break status;
+            Path::Tls(connection) => {
+                self.request_over_tls(dialog, &message, &next_hop, connection, &mut waiting)
+                    .await
             }
-            wait = (wait * 2).min(T2);
         };
         self.state().requests.remove(&branch);
         match status {
@@ -1712,6 +1952,94 @@ impl Inner {
         }
         status
     }
+}
+
+/// Statuses of the responses to a request of ours.
+type Responses = mpsc::UnboundedReceiver<u16>;
+
+impl Inner {
+    async fn request_over_udp(
+        &self,
+        message: &str,
+        next_hop: &str,
+        peer: SocketAddr,
+        waiting: &mut Responses,
+    ) -> Option<u16> {
+        let destination = next_hop_addr(next_hop, 5060, peer).await.unwrap_or(peer);
+        let give_up_at = tokio::time::Instant::now() + TRANSACTION_TIME;
+        let (mut wait, mut sent) = (T1, 0);
+        loop {
+            self.send(message, &Path::Udp(destination)).await;
+            sent += 1;
+            if sent > 3 && peer != destination {
+                // Nobody there: also try where the caller's requests come from.
+                self.send(message, &Path::Udp(peer)).await;
+            }
+            let again_at = (tokio::time::Instant::now() + wait).min(give_up_at);
+            let status = loop {
+                match tokio::time::timeout_at(again_at, waiting.recv()).await {
+                    Ok(Some(status)) if status >= 200 => break Some(status),
+                    // Heard: no hurry any more.
+                    Ok(Some(_)) => wait = T2,
+                    Ok(None) | Err(_) => break None,
+                }
+            };
+            if status.is_some() || tokio::time::Instant::now() >= give_up_at {
+                return status;
+            }
+            wait = (wait * 2).min(T2);
+        }
+    }
+
+    /// Over the caller's connection, or a new one if that is gone or does
+    /// not answer.
+    async fn request_over_tls(
+        &self,
+        dialog: &Dialog,
+        message: &str,
+        next_hop: &str,
+        connection: Arc<Connection>,
+        waiting: &mut Responses,
+    ) -> Option<u16> {
+        if connection.send(message) {
+            let status = tokio::select! {
+                biased;
+                status = final_status(waiting) => status,
+                () = connection.closed() => None,
+                () = tokio::time::sleep(TRANSACTION_TIME / 2) => None,
+            };
+            if status.is_some() {
+                return status;
+            }
+        }
+        let tls = self.tls.as_ref()?;
+        let (host, port) = sip::host_port(next_hop, tls::DEFAULT_PORT)?;
+        let peer = SocketAddr::new(connection.peer.ip(), port);
+        let to = next_hop_addr(next_hop, port, peer).await?;
+        let connection = match tls.connect(to, &host).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                warn!("call {}: {error}", dialog.call.call_id);
+                return None;
+            }
+        };
+        dialog.state().peer = Path::Tls(Arc::clone(&connection));
+        connection.send(message);
+        tokio::time::timeout(TRANSACTION_TIME, final_status(waiting))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// The final status among the responses to a request.
+async fn final_status(responses: &mut Responses) -> Option<u16> {
+    while let Some(status) = responses.recv().await {
+        if status >= 200 {
+            return Some(status);
+        }
+    }
+    None
 }
 
 /// The signalling of an answered call, for its handles.
@@ -1751,7 +2079,7 @@ impl Signalling {
         info!("call {}: transfer", dialog.call.call_id);
         let headers = format!(
             "Contact: {}\r\nRefer-To: <{target}>\r\nReferred-By: <{}>\r\n",
-            contact(&dialog.token, &dialog.host),
+            dialog.contact,
             sip::uri(&dialog.local),
         );
         match self.inner.request(dialog, "REFER", &headers).await {
@@ -1836,12 +2164,7 @@ impl Dialog {
 
     /// A request in this call, the URI it is to be sent to, and the caller's
     /// last known address.
-    fn write_request(
-        &self,
-        method: &str,
-        headers: &str,
-        branch: &str,
-    ) -> (String, String, SocketAddr) {
+    fn write_request(&self, method: &str, headers: &str, branch: &str) -> (String, String, Path) {
         let mut state = self.state();
         state.local_cseq += 1;
         let mut routes = state.route_set.clone();
@@ -1858,8 +2181,9 @@ impl Dialog {
         }
         let mut message = format!(
             "{method} {uri} SIP/2.0\r\n\
-             Via: SIP/2.0/UDP {};branch={branch};rport\r\n\
+             Via: SIP/2.0/{} {};branch={branch};rport\r\n\
              Max-Forwards: 70\r\n",
+            if self.tls { "TLS" } else { "UDP" },
             self.host
         );
         for route in &routes {
@@ -1870,7 +2194,7 @@ impl Dialog {
              User-Agent: {SERVER}\r\n{headers}Content-Length: 0\r\n\r\n",
             self.local, self.remote, self.id.call_id, state.local_cseq
         ));
-        (message, next_hop, state.peer)
+        (message, next_hop, state.peer.clone())
     }
 }
 
@@ -1887,12 +2211,9 @@ fn renegotiated(agreed: &Agreed, remote: Option<SocketAddr>, send: bool) -> Medi
         payload_type: agreed.payload_type,
         codec_map: agreed.codec_map.clone(),
         telephone_event: agreed.telephone_event,
+        srtp: agreed.security.keys(),
         send,
     }
-}
-
-fn contact(user: &str, host: &str) -> String {
-    format!("<sip:{user}@{host}>")
 }
 
 /// Agree to the caller refreshing the call from time to time (RFC 4028), if
@@ -1973,17 +2294,30 @@ fn sdp_body(message: &SipMessage) -> std::result::Result<Option<String>, u16> {
         .ok_or(415)
 }
 
-async fn resolve(uri: &str) -> Option<SocketAddr> {
-    let (host, port) = sip::host_port(uri)?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return (!ip.is_unspecified()).then(|| SocketAddr::new(ip, port));
-    }
-    let lookup = tokio::net::lookup_host((host.as_str(), port));
-    let mut found = tokio::time::timeout(Duration::from_secs(2), lookup)
-        .await
-        .ok()?
-        .ok()?;
-    found.next()
+/// Where to send a request for `uri`; `peer` is where the caller's come from.
+async fn next_hop_addr(uri: &str, default_port: u16, peer: SocketAddr) -> Option<SocketAddr> {
+    let (host, port) = sip::host_port(uri, default_port)?;
+    let addr = match host.parse::<IpAddr>() {
+        Ok(ip) => Some(SocketAddr::new(ip, port)).filter(|_| !ip.is_unspecified()),
+        Err(_) => {
+            let lookup = tokio::net::lookup_host((host.as_str(), port));
+            let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+                .await
+                .ok()?
+                .ok()?;
+            nearest(found, peer.ip())
+        }
+    }?;
+    // The caller may have named an address behind its NAT.
+    let unreachable = is_private(addr.ip()) && !is_private(peer.ip());
+    Some(if unreachable { peer } else { addr })
+}
+
+/// Of the addresses of a name, the one the caller uses, or else one of the
+/// same family: a socket for IPv4 cannot send to IPv6, and the caller may not
+/// listen on both.
+fn nearest(addrs: impl Iterator<Item = SocketAddr>, peer: IpAddr) -> Option<SocketAddr> {
+    addrs.min_by_key(|addr| (addr.ip() != peer, addr.is_ipv4() != peer.is_ipv4()))
 }
 
 fn is_private(ip: IpAddr) -> bool {
@@ -1997,5 +2331,29 @@ fn is_private(ip: IpAddr) -> bool {
                 || (a == 100 && b & 0xc0 == 64)
         }
         IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest;
+
+    #[test]
+    fn a_name_with_several_addresses_leads_to_the_one_the_caller_uses() {
+        let pick = |addrs: &[&str], peer: &str| {
+            let addrs = addrs.iter().map(|addr| addr.parse().unwrap());
+            nearest(addrs, peer.parse().unwrap()).map(|addr| addr.to_string())
+        };
+        let both = ["[2001:db8::1]:5061", "192.0.2.1:5061", "192.0.2.2:5061"];
+        for (peer, expected) in [
+            ("192.0.2.2", "192.0.2.2:5061"),
+            // Calls from one address, is called on another.
+            ("198.51.100.1", "192.0.2.1:5061"),
+            ("2001:db8::9", "[2001:db8::1]:5061"),
+        ] {
+            assert_eq!(pick(&both, peer).as_deref(), Some(expected));
+        }
+        assert_eq!(pick(&both[..1], "192.0.2.1").as_deref(), Some(both[0]));
+        assert_eq!(pick(&[], "192.0.2.1"), None);
     }
 }

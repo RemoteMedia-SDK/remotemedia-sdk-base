@@ -1,5 +1,6 @@
 //! SDP negotiation primitives.
 
+use crate::srtp::SdesKey;
 use crate::{AudioCodec, Error, Result, TelephonyTransportConfig};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -53,12 +54,19 @@ pub struct SdpAudioOffer {
     pub media_lines: Vec<String>,
     /// Which of `media_lines` this is.
     pub media_index: usize,
+    /// The keys offered for SRTP that can be used, preferred first.
+    pub crypto: Vec<SdesKey>,
 }
 
 impl SdpAudioOffer {
-    /// The audio is plain RTP, the only profile this transport speaks.
+    /// The audio is plain RTP.
     pub fn is_plain_rtp(&self) -> bool {
         is_plain_rtp(&self.protocol)
+    }
+
+    /// The audio is SRTP with its keys in the SDP.
+    pub fn is_srtp(&self) -> bool {
+        is_srtp(&self.protocol)
     }
 
     /// Where the other side wants its media, if it named an address now.
@@ -83,6 +91,12 @@ fn is_plain_rtp(protocol: &str) -> bool {
         .any(|plain| protocol.eq_ignore_ascii_case(plain))
 }
 
+fn is_srtp(protocol: &str) -> bool {
+    ["RTP/SAVP", "RTP/SAVPF"]
+        .iter()
+        .any(|secure| protocol.eq_ignore_ascii_case(secure))
+}
+
 /// This side of a call's audio, as an SDP offer or answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAudio {
@@ -100,6 +114,9 @@ pub struct LocalAudio {
     pub telephone_event: Option<u8>,
     /// Direction from this side.
     pub direction: MediaDirection,
+    /// Our keys, for SRTP: one in an answer, those to choose from in an
+    /// offer. The description then holds them, and is not for logs.
+    pub crypto: Vec<SdesKey>,
 }
 
 impl LocalAudio {
@@ -133,7 +150,11 @@ impl LocalAudio {
     }
 
     fn write_audio(&self, sdp: &mut String, offer: Option<&SdpAudioOffer>) {
-        let protocol = offer.map_or("RTP/AVP", |offer| offer.protocol.as_str());
+        let protocol = match offer {
+            Some(offer) => offer.protocol.as_str(),
+            None if self.crypto.is_empty() => "RTP/AVP",
+            None => "RTP/SAVP",
+        };
         let formats: Vec<String> = self
             .codecs
             .iter()
@@ -162,6 +183,9 @@ impl LocalAudio {
             sdp.push_str(&format!(
                 "a=rtpmap:{payload_type} telephone-event/{rate}\r\na=fmtp:{payload_type} 0-15\r\n"
             ));
+        }
+        for key in &self.crypto {
+            sdp.push_str(&format!("a=crypto:{}\r\n", key.sdp_value()));
         }
         sdp.push_str("a=ptime:20\r\n");
         sdp.push_str(match self.direction {
@@ -222,11 +246,23 @@ struct AudioSection {
     telephone_events: Vec<(u8, u32)>,
     ptime_ms: Option<u16>,
     direction: Option<MediaDirection>,
+    crypto: Vec<SdesKey>,
 }
 
 /// Parse the audio offer of an SDP body: the first plain-RTP audio line in
 /// use, or the first audio line if there is none.
 pub fn parse_audio_offer(sdp: &str) -> Result<SdpAudioOffer> {
+    parse_audio(sdp, |section| is_plain_rtp(&section.protocol))
+}
+
+/// [`parse_audio_offer`], but a line with SRTP that can be used comes first.
+pub fn parse_secure_audio_offer(sdp: &str) -> Result<SdpAudioOffer> {
+    parse_audio(sdp, |section| {
+        is_srtp(&section.protocol) && !section.crypto.is_empty()
+    })
+}
+
+fn parse_audio(sdp: &str, preferred: impl Fn(&AudioSection) -> bool) -> Result<SdpAudioOffer> {
     let mut session_connection: Option<String> = None;
     let mut session_direction = MediaDirection::SendRecv;
     let mut media_lines = Vec::new();
@@ -289,14 +325,22 @@ pub fn parse_audio_offer(sdp: &str) -> Result<SdpAudioOffer> {
                 Err(Error::Sdp(message)) if message.starts_with("unsupported rtpmap codec") => {}
                 Err(e) => return Err(e),
             }
+        } else if let Some(rest) = line.strip_prefix("a=crypto:") {
+            section.crypto.extend(SdesKey::parse(rest));
         } else if let Some(rest) = line.strip_prefix("a=ptime:") {
             section.ptime_ms = rest.trim().parse::<u16>().ok();
         }
     }
 
+    let used = |section: &AudioSection| section.port != 0;
     let chosen = sections
         .iter()
-        .position(|section| section.port != 0 && is_plain_rtp(&section.protocol))
+        .position(|section| used(section) && preferred(section))
+        .or_else(|| {
+            sections
+                .iter()
+                .position(|section| used(section) && is_plain_rtp(&section.protocol))
+        })
         .unwrap_or(0);
     if sections.is_empty() {
         return Err(Error::Sdp("missing SDP audio m-line".to_string()));
@@ -318,6 +362,7 @@ pub fn parse_audio_offer(sdp: &str) -> Result<SdpAudioOffer> {
         telephone_events: section.telephone_events,
         media_lines,
         media_index: section.index,
+        crypto: section.crypto,
     })
 }
 
@@ -360,11 +405,18 @@ fn parse_telephone_event(rtpmap: &str) -> Option<(u8, u32)> {
 /// Packet times this transport can send.
 const PACKET_TIMES_MS: [u16; 5] = [10, 20, 30, 40, 60];
 
-/// Negotiate an audio codec from an offer and transport preferences.
+/// Negotiate an audio codec from a plain RTP offer and transport preferences.
+/// An encrypted one is an error: its answer would have to be, too.
 pub fn negotiate_audio(
     offer: &SdpAudioOffer,
     config: &TelephonyTransportConfig,
 ) -> Result<NegotiatedAudio> {
+    if !offer.is_plain_rtp() {
+        return Err(Error::Sdp(format!(
+            "media profile {} is not plain RTP",
+            offer.protocol
+        )));
+    }
     for preferred in &config.codec_preferences {
         for payload_type in &offer.payload_types {
             if offer.rtpmap.get(payload_type) == Some(preferred) {
@@ -548,6 +600,7 @@ a=sendrecv\r\n";
             codecs: vec![(AudioCodec::Pcma, 8)],
             telephone_event: Some(96),
             direction: offer.direction.answer(),
+            crypto: Vec::new(),
         }
         .describe(Some(&offer));
         let media: Vec<&str> = answer.lines().filter(|l| l.starts_with("m=")).collect();

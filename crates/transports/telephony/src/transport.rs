@@ -307,11 +307,10 @@ impl TelephonyTransport {
         let offer = match parse_audio_offer(&request.body) {
             Ok(offer) => offer,
             Err(e) => {
-                let body_preview: String = request.body.chars().take(512).collect();
+                // Not the body: it may hold media keys.
                 warn!(
                     error = %e,
                     body_len = request.body.len(),
-                    body_preview = %body_preview,
                     "failed to parse SIP INVITE SDP offer"
                 );
                 return Ok(InboundInvitePreparation::Rejected(SipTransactionResponse {

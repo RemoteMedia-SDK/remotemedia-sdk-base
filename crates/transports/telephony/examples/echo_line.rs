@@ -12,6 +12,8 @@
 //! | `media_timeout_ms=30000` | when a silent caller is given up |
 //! | `record=DIR` | write both directions of each call, mu-law mono (`sox -t ul -r 8000`) |
 //! | `transfer=sip:...` | where `*` sends the caller |
+//! | `tls=127.0.0.1:5061 cert=PEM key=PEM ca=PEM` | also SIP over TLS |
+//! | `encryption=required` | refuse what is not encrypted |
 //!
 //! `#` hangs up. Events and the final report go to the standard output.
 
@@ -51,7 +53,23 @@ async fn main() -> AnyResult<()> {
         None => (defaults.rtp_port_start, defaults.rtp_port_end),
     };
     let calls = number("calls")?.unwrap_or(100);
+    let tls = match (args.get("cert"), args.get("key")) {
+        (Some(cert), Some(key)) => {
+            let mut tls = SipTlsConfig::new(cert, key);
+            if let Some(address) = args.get("tls") {
+                tls.bind_address.clone_from(address);
+            }
+            tls.ca_path = args.get("ca").cloned();
+            Some(tls)
+        }
+        _ => None,
+    };
     let config = TelephonyTransportConfig {
+        tls,
+        encryption: match args.get("encryption").map(String::as_str) {
+            Some("required") => Encryption::Required,
+            _ => Encryption::Optional,
+        },
         sip_bind_address: args
             .get("bind")
             .map_or("127.0.0.1:5060", String::as_str)
@@ -109,9 +127,10 @@ impl Line {
     async fn take(&self, incoming: IncomingCall) -> AnyResult<()> {
         let id = incoming.info().sip_call_id.clone();
         println!(
-            "{id} from {} to {}",
+            "{id} from {} to {}, {:?}",
             incoming.info().from,
-            incoming.info().to
+            incoming.info().to,
+            incoming.info().encryption
         );
         if !self.decide.is_zero() {
             incoming.ringing().await;
