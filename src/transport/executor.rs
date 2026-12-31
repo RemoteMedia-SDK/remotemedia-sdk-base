@@ -765,7 +765,7 @@ pub struct PipelineExecutor {
     /// a previous one's leftover workers) would share channels.
     instance_tag: String,
     /// Shared pipeline sessions keyed by logical room/session key.
-    shared_sessions: Arc<RwLock<HashMap<String, Arc<SharedPipelineSession>>>>,
+    shared_sessions: Arc<super::shared_session::SharedSessions>,
     /// Process-wide control bus for client-side pub/sub/intercept.
     ///
     /// Populated automatically for every session created via
@@ -1490,7 +1490,8 @@ impl PipelineExecutor {
     ///
     /// The `key` is a logical room/session key chosen by the host. WebRTC,
     /// telephony, HTTP, gRPC, and FFI transports that use the same executor and
-    /// key will share one core session and attach as participants.
+    /// key will share one core session and attach as participants. It is kept
+    /// under that key until it is closed.
     pub async fn get_or_create_shared_session(
         &self,
         key: impl Into<String>,
@@ -1515,6 +1516,7 @@ impl PipelineExecutor {
             }
         }
 
+        shared.set_listed_in(&self.shared_sessions);
         sessions.insert(key, Arc::clone(&shared));
         Ok(shared)
     }
@@ -2125,10 +2127,8 @@ mod tests {
         session.close().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn shared_sessions_reuse_key_and_broadcast_outputs() {
-        let executor = PipelineExecutor::new().unwrap();
-        let manifest = Arc::new(Manifest {
+    fn pass_through() -> Arc<Manifest> {
+        Arc::new(Manifest {
             version: "v1".to_string(),
             metadata: ManifestMetadata {
                 name: "shared-session-test".to_string(),
@@ -2143,7 +2143,13 @@ mod tests {
             connections: vec![],
             python_env: None,
             plugins: Vec::new(),
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn shared_sessions_reuse_key_and_broadcast_outputs() {
+        let executor = PipelineExecutor::new().unwrap();
+        let manifest = pass_through();
 
         let shared = executor
             .get_or_create_shared_session("room-a", Arc::clone(&manifest))
@@ -2192,6 +2198,58 @@ mod tests {
         assert!(matches!(second.data, RuntimeData::Text(ref text) if text == "hello"));
 
         shared.close().await.unwrap();
+    }
+
+    /// A closed session is not kept, whoever closed it: a host that names a
+    /// key per visitor would otherwise keep one for each it ever had.
+    #[tokio::test]
+    async fn closed_shared_sessions_are_forgotten() {
+        let executor = PipelineExecutor::new().unwrap();
+        for visitor in 0..3 {
+            let key = format!("visitor-{visitor}");
+            let shared = executor
+                .get_or_create_shared_session(key.clone(), pass_through())
+                .await
+                .unwrap();
+            assert!(executor.shared_session(&key).await.is_some());
+            let gone = Arc::downgrade(&shared);
+            shared.close().await.unwrap();
+            assert!(executor.shared_session(&key).await.is_none());
+            drop(shared);
+            assert!(gone.upgrade().is_none());
+        }
+        assert!(executor.shared_sessions.read().await.is_empty());
+    }
+
+    /// A session that ended by itself is replaced under its key, and only then
+    /// closed by who still held it. That does not end its successor.
+    #[tokio::test]
+    async fn a_shared_session_closed_late_leaves_its_successor() {
+        let executor = PipelineExecutor::new().unwrap();
+        let ended = executor
+            .get_or_create_shared_session("room-a", pass_through())
+            .await
+            .unwrap();
+        ended.request_drain().await;
+        let has_ended = async {
+            while ended.is_active().await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), has_ended)
+            .await
+            .unwrap();
+        let successor = executor
+            .get_or_create_shared_session("room-a", pass_through())
+            .await
+            .unwrap();
+        assert_ne!(ended.session_id(), successor.session_id());
+
+        ended.close().await.unwrap();
+        let found = executor.shared_session("room-a").await.unwrap();
+        assert!(Arc::ptr_eq(&found, &successor));
+        assert!(successor.is_active().await);
+        successor.close().await.unwrap();
     }
 
     #[tokio::test]
