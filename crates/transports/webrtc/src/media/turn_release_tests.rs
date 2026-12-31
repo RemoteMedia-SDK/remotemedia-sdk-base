@@ -114,6 +114,7 @@ async fn wait_for(reports: &Reports, what: impl Fn(&AudioReleased) -> bool) -> A
 #[tokio::test]
 async fn interrupted_turn_reports_a_strict_prefix_and_no_queued_frames() {
     let (track, reports) = reporting_track("alice").await;
+    let started = std::time::Instant::now();
     // Two text chunks of 400 ms and a long one, sent at real time.
     speak(&track, "t1", 0, 400).await;
     speak(&track, "t1", 1, 400).await;
@@ -125,6 +126,7 @@ async fn interrupted_turn_reports_a_strict_prefix_and_no_queued_frames() {
     assert!(dropped > 0, "frames were still queued at the flush");
 
     let after = wait_for(&reports, |r| r.flushed).await;
+    let elapsed = started.elapsed();
     assert_eq!(after.member, "alice");
     assert_eq!(after.turn_id, "t1");
     assert!(after.released_ms < queued_ms, "a prefix: {after:?}");
@@ -148,15 +150,19 @@ async fn interrupted_turn_reports_a_strict_prefix_and_no_queued_frames() {
     assert_eq!(u64::from(track.timestamp().await) / 48, after.released_ms);
     let last = reports.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.released_ms, after.released_ms);
-    // Reports while sending were at most one per 100 ms (plus the flush, and
-    // one each time the sender overtook this test's encoding).
+    // While sending there is a report at first and then at most one per 100 ms
+    // of time, which is more than the audio sent when the sender runs late.
+    // The flush adds one.
     let count = reports
         .lock()
         .unwrap()
         .iter()
         .filter(|r| !r.drained)
-        .count() as u64;
-    assert!(count <= after.released_ms / 100 + 3, "{count} reports");
+        .count() as u128;
+    assert!(
+        count <= elapsed.as_millis() / 100 + 2,
+        "{count} reports in {elapsed:?}"
+    );
     track.shutdown().await.unwrap();
 }
 

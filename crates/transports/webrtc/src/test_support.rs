@@ -39,6 +39,19 @@ pub(crate) async fn negotiate(offer: &RTCPeerConnection, answer: &RTCPeerConnect
         .unwrap();
 }
 
+/// The outcome of closing a peer whose other side closed first. The end of the
+/// connection arrives on its own time, and while it does a data channel that is
+/// still open cannot say that it closes: that alone is not a failure.
+pub(crate) fn closed_second<E: std::fmt::Display>(closed: Result<(), E>) {
+    if let Err(e) = closed {
+        let e = e.to_string();
+        assert!(
+            e.contains("sending reset packet in non-Established state"),
+            "{e}"
+        );
+    }
+}
+
 use remotemedia_core::manifest::{Manifest, NodeManifest};
 use remotemedia_core::transport::session_control::SessionControl;
 use remotemedia_core::transport::{ExecutorConfig, PipelineExecutor};

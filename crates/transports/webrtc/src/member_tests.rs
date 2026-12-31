@@ -156,9 +156,14 @@ async fn end_reason(
     .expect("the session ends")
 }
 
+/// How long an output may take. The large one crosses an unoptimized SCTP and
+/// DTLS stack twice: half a second on an idle machine, but 26 s was seen, with
+/// data arriving all along, when twenty copies of these tests shared 4 cores.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(90);
+
 async fn next_output(peer: &MemberPeer) -> RuntimeData {
     loop {
-        match timeout(Duration::from_secs(15), peer.recv()).await {
+        match timeout(OUTPUT_TIMEOUT, peer.recv()).await {
             Ok(Some(MemberEvent::Output(data))) => return data,
             Ok(Some(other)) => panic!("expected an output, got {other:?}"),
             Ok(None) => panic!("member closed"),

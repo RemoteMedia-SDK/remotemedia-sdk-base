@@ -259,7 +259,7 @@ async fn channel_owners_real_loopback_retains_receives_and_attributes_compatibil
         .await;
     sender.close().await.unwrap();
     offer.close().await.unwrap();
-    answer.close().await.unwrap();
+    crate::test_support::closed_second(answer.close().await);
     let retained = result.unwrap().expect("local WebRTC negotiation timed out");
     assert_eq!(&retained[..], &(7..19).collect::<Vec<u8>>());
 }

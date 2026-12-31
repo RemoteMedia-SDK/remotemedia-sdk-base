@@ -166,6 +166,6 @@ async fn local_peer_case(advertised: Option<u32>) {
         .catch_unwind()
         .await;
     sender.close().await.unwrap();
-    receiver.close().await.unwrap();
+    crate::test_support::closed_second(receiver.close().await);
     result.unwrap().expect("local outgoing wire test timed out");
 }
