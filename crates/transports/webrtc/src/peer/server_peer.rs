@@ -586,6 +586,13 @@ impl SharedPipelineSession {
         self.core.is_active().await
     }
 
+    /// Whether the session was told to drain ([`Self::end_input`]). One that
+    /// is no longer active then ended because its input did, and its members
+    /// may still be receiving its last outputs.
+    pub fn drain_requested(&self) -> bool {
+        *self.core.watch_drain().borrow()
+    }
+
     /// The session's outputs, for a host that delivers them itself.
     /// Addressing (`participant.to`) is the subscriber's to apply.
     pub fn subscribe_outputs(&self) -> SharedPipelineOutputReceivers {
