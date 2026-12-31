@@ -1294,12 +1294,11 @@ impl Inner {
         }
     }
 
-    /// The address we are reached at from `peer`.
-    fn own_ip(&self, peer: SocketAddr) -> String {
+    /// The address we are reached at from `peer` by what is bound to `bound`.
+    fn own_ip(&self, bound: IpAddr, peer: SocketAddr) -> String {
         if let Some(address) = &self.config.advertised_media_address {
             return address.trim().to_string();
         }
-        let bound = self.local_addr.ip();
         if !bound.is_unspecified() {
             return bound.to_string();
         }
@@ -1314,11 +1313,11 @@ impl Inner {
 
     /// `host:port` of our Contact and Via.
     fn own_host(&self, peer: &Path) -> String {
-        let ip = self.own_ip(peer.addr());
         let bound = match (peer, &self.tls) {
             (Path::Tls(_), Some(tls)) => tls.local_addr,
             _ => self.local_addr,
         };
+        let ip = self.own_ip(bound.ip(), peer.addr());
         let port = bound.port();
         if ip.contains(':') {
             format!("[{ip}]:{port}")
@@ -1411,7 +1410,8 @@ impl Inner {
             .as_ref()
             .map_or(MediaDirection::SendRecv, |offer| offer.direction.answer());
         let audio = LocalAudio {
-            address: self.own_ip(invite.request.peer),
+            // The RTP ports are bound where SIP over UDP is.
+            address: self.own_ip(self.local_addr.ip(), invite.request.peer),
             port: rtp_port.port(),
             session_id: u64::from(rand::random::<u32>()),
             version: 1,

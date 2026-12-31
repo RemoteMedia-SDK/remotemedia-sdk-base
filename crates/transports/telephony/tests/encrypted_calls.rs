@@ -410,6 +410,41 @@ async fn an_encrypted_call_from_end_to_end() {
     }
 }
 
+/// SIP over TLS may be bound to another address than SIP over UDP.
+#[tokio::test]
+async fn a_caller_over_tls_is_told_the_address_of_tls() {
+    let mut config = config();
+    config.tls.as_mut().unwrap().bind_address = "127.0.0.2:0".into();
+    let server = server(config).await;
+    let mut phone = Phone::new(&server).await;
+    phone
+        .send(&phone.message("INVITE", 1, &phone.secure()))
+        .await;
+    phone.expect("SIP/2.0 100").await;
+    let incoming = server.next_call().await.unwrap();
+    let mut call = incoming.accept(echo()).await.unwrap();
+    let answer = phone.expect("SIP/2.0 200").await;
+    let tls = server.tls_addr().unwrap();
+    let contact = header(&answer, "Contact");
+    assert!(
+        contact.ends_with(&format!("@{tls};transport=tls>")),
+        "{contact}"
+    );
+    // The audio stays where its ports are bound.
+    assert!(answer.contains("c=IN IP4 127.0.0.1\r\n"), "{answer}");
+    phone.take(&answer);
+    phone.send(&phone.message("ACK", 1, "")).await;
+    assert!(phone.echoes(0.25).await >= 20);
+
+    let handle = call.handle();
+    tokio::spawn(async move { handle.hangup("done").await });
+    let bye = phone.expect("BYE sip:a@").await;
+    let via = header(&bye, "Via");
+    assert!(via.starts_with(&format!("SIP/2.0/TLS {tls};")), "{via}");
+    phone.answer(&bye).await;
+    end_of(&mut call).await;
+}
+
 #[tokio::test]
 async fn a_required_trunk_gets_no_plain_call() {
     let server = server(TelephonyTransportConfig {
