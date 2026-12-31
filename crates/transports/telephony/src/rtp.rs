@@ -9,7 +9,8 @@ mod copy_tests;
 mod turn_tests;
 
 use crate::codec::{decode_g711, encode_g711, CodecMap, OpusCodec};
-use crate::jitter::{JitterBuffer, JitterDecision};
+use crate::jitter::{JitterBuffer, JitterDecision, JitterGap, JitterStats};
+use crate::resample::Resampler;
 use crate::session::{apply_frame_metadata, CallId, CallLegId, ParticipantRole};
 use crate::{AudioCodec, Error, Result};
 use remotemedia_core::audio::pcm_frames::AudioPcmPacketizer;
@@ -19,9 +20,14 @@ use remotemedia_core::transport::turn_audio::{
 };
 use remotemedia_core::transport::TransportData;
 use remotemedia_types::{CopyContext, CopyReason, SharedBuffer, SharedBytes};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Lost packets replaced by silence for one gap: one second at 20 ms. The rest
+/// of a longer gap is left out.
+const MAX_CONCEALED_PACKETS: u32 = 50;
 
 /// RTP packet metadata tracked before packet payload decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +112,14 @@ impl RtpPacketizer {
         self.next_timestamp = self.next_timestamp.wrapping_add(self.samples_per_frame);
         self.mark_next = false;
         packet
+    }
+
+    /// Leave out `frames` frame times that nothing was sent in, so the
+    /// receiver plays what follows at its time and builds up no delay.
+    pub fn skip_frames(&mut self, frames: u32) {
+        self.next_timestamp = self
+            .next_timestamp
+            .wrapping_add(self.samples_per_frame.wrapping_mul(frames));
     }
 
     /// Return the sequence number that will be used for the next packet.
@@ -236,13 +250,25 @@ pub fn sequence_is_newer(candidate: u16, reference: u16) -> bool {
     delta != 0 && delta < 0x8000
 }
 
-/// Allocates even RTP ports from a configured range.
+/// How long a port rests after its call before another call gets it, while
+/// others are free: the last caller may still be sending to it.
+const PORT_REST: Duration = Duration::from_secs(60);
+
+/// Allocates even RTP ports from a configured range, in turn.
 #[derive(Debug, Clone)]
 pub struct RtpPortAllocator {
     start: u16,
     end: u16,
     bind_ip: IpAddr,
-    allocated: Arc<Mutex<BTreeSet<u16>>>,
+    ports: Arc<Mutex<PortState>>,
+}
+
+#[derive(Debug, Default)]
+struct PortState {
+    in_use: BTreeSet<u16>,
+    released: HashMap<u16, Instant>,
+    /// Where the next search starts.
+    next: u16,
 }
 
 impl RtpPortAllocator {
@@ -256,32 +282,65 @@ impl RtpPortAllocator {
             start,
             end,
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            allocated: Arc::new(Mutex::new(BTreeSet::new())),
+            ports: Arc::new(Mutex::new(PortState {
+                next: start,
+                ..PortState::default()
+            })),
         })
     }
 
-    /// Allocate the next available even RTP port.
+    /// Bind allocated ports on this address instead of all IPv4 addresses.
+    pub fn with_bind_ip(mut self, bind_ip: IpAddr) -> Self {
+        self.bind_ip = bind_ip;
+        self
+    }
+
+    /// Allocate an even RTP port: the next free one that no recent call
+    /// used, or else the free one that has rested longest.
     pub fn allocate(&self) -> Result<RtpPortLease> {
-        let mut allocated = self
-            .allocated
+        let mut state = self
+            .ports
             .lock()
             .map_err(|_| Error::Rtp("RTP port allocator lock poisoned".to_string()))?;
-        for port in self.start..=self.end {
-            if port % 2 != 0 || allocated.contains(&port) {
+        let now = Instant::now();
+        let mut rested_longest: Option<(Instant, u16)> = None;
+        let mut found = None;
+        for port in (state.next..=self.end).chain(self.start..state.next) {
+            if port % 2 != 0 || state.in_use.contains(&port) {
                 continue;
             }
-            allocated.insert(port);
-            return Ok(RtpPortLease {
-                port,
-                bind_ip: self.bind_ip,
-                allocated: self.allocated.clone(),
-            });
+            match state.released.get(&port) {
+                Some(&released) if now.duration_since(released) < PORT_REST => {
+                    if rested_longest.is_none_or(|(longest, _)| released < longest) {
+                        rested_longest = Some((released, port));
+                    }
+                }
+                _ => {
+                    found = Some(port);
+                    break;
+                }
+            }
         }
-
-        Err(Error::Rtp(format!(
-            "no available RTP ports in range {}-{}",
-            self.start, self.end
-        )))
+        let port = found
+            .or(rested_longest.map(|(_, port)| port))
+            .ok_or_else(|| {
+                Error::Rtp(format!(
+                    "no available RTP ports in range {}-{}",
+                    self.start, self.end
+                ))
+            })?;
+        state.in_use.insert(port);
+        state.released.remove(&port);
+        state.next = if port >= self.end {
+            self.start
+        } else {
+            port + 1
+        };
+        Ok(RtpPortLease {
+            port,
+            bind_ip: self.bind_ip,
+            ports: self.ports.clone(),
+        })
     }
 }
 
@@ -290,7 +349,7 @@ impl RtpPortAllocator {
 pub struct RtpPortLease {
     port: u16,
     bind_ip: IpAddr,
-    allocated: Arc<Mutex<BTreeSet<u16>>>,
+    ports: Arc<Mutex<PortState>>,
 }
 
 /// RTP media session for one inbound audio stream.
@@ -306,6 +365,10 @@ pub struct RtpMediaSession {
     plc_payload_type: u8,
     plc_sample_rate_hz: u32,
     plc_samples_per_frame: usize,
+    telephone_event: Option<u8>,
+    /// Silent frames already produced for audio that did not come
+    /// ([`Self::fill_frame`]): the gap they belong to is not filled twice.
+    filled: u32,
 }
 
 impl RtpMediaSession {
@@ -338,7 +401,97 @@ impl RtpMediaSession {
             plc_payload_type: plc_payload.map(|payload| payload.payload_type).unwrap_or(0),
             plc_sample_rate_hz,
             plc_samples_per_frame,
+            telephone_event: None,
+            filled: 0,
         }
+    }
+
+    /// The negotiated codec's payload type, used for concealed audio, and
+    /// that of keypad digits, whose packets keep their place in the sequence
+    /// but carry no audio.
+    pub fn with_payload_types(mut self, audio: u8, telephone_event: Option<u8>) -> Self {
+        self.set_payload_types(audio, telephone_event);
+        self
+    }
+
+    pub(crate) fn set_payload_types(&mut self, audio: u8, telephone_event: Option<u8>) {
+        if let Some(payload) = self.codec_map.get(audio) {
+            self.plc_payload_type = audio;
+            self.plc_sample_rate_hz = payload.clock_rate_hz;
+            self.plc_samples_per_frame = (payload.clock_rate_hz / 50) as usize;
+        }
+        self.telephone_event = telephone_event;
+    }
+
+    pub(crate) fn set_codec_map(&mut self, codec_map: CodecMap) {
+        self.codec_map = codec_map;
+    }
+
+    /// Sample rate of the decoded audio.
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.plc_sample_rate_hz
+    }
+
+    /// What the jitter buffer has seen.
+    pub fn jitter_stats(&self) -> JitterStats {
+        self.jitter.stats()
+    }
+
+    /// True while packets wait behind a missing one.
+    pub fn is_waiting(&self) -> bool {
+        self.jitter.is_waiting()
+    }
+
+    /// Whether a datagram is RTP of this call: one of its codecs, a keypad
+    /// digit or comfort noise.
+    pub(crate) fn recognizes(&self, info: &RtpPacketInfo) -> bool {
+        self.codec_map.get(info.payload_type).is_some() || self.carries_no_audio(info.payload_type)
+    }
+
+    /// The payload type is the call's telephone-event.
+    pub(crate) fn is_telephone_event(&self, payload_type: u8) -> bool {
+        self.telephone_event == Some(payload_type)
+    }
+
+    fn carries_no_audio(&self, payload_type: u8) -> bool {
+        const COMFORT_NOISE: u8 = 13;
+        self.is_telephone_event(payload_type)
+            || (payload_type == COMFORT_NOISE && self.codec_map.get(COMFORT_NOISE).is_none())
+    }
+
+    /// Silence for a frame time in which nothing came from the caller, so
+    /// the pipeline's clock goes on. Should packets for that time still be
+    /// found missing, they are not concealed again.
+    pub fn fill_frame(&mut self) -> TransportData {
+        self.filled = self.filled.saturating_add(1);
+        self.plc_transport_data(0)
+    }
+
+    /// Stop waiting for missing packets and return what came after them.
+    pub fn give_up_waiting(&mut self) -> Result<Vec<TransportData>> {
+        let mut frames = Vec::new();
+        while let Some(gap) = self.jitter.skip_gap() {
+            self.conceal(gap, &mut frames);
+            self.drain_ready(&mut frames)?;
+        }
+        Ok(frames)
+    }
+
+    fn conceal(&mut self, gap: JitterGap, frames: &mut Vec<TransportData>) {
+        // Silence in place of the lost audio keeps the caller's timing.
+        let already = std::mem::take(&mut self.filled).min(gap.count);
+        for offset in 0..(gap.count - already).min(MAX_CONCEALED_PACKETS) as u16 {
+            frames.push(self.plc_transport_data(gap.first.wrapping_add(offset)));
+        }
+    }
+
+    fn drain_ready(&mut self, frames: &mut Vec<TransportData>) -> Result<()> {
+        while let Some(packet) = self.jitter.pop_ready() {
+            if !self.carries_no_audio(packet.info.payload_type) {
+                frames.push(self.packet_to_transport_data(packet)?);
+            }
+        }
+        Ok(())
     }
 
     /// Admit an RTP datagram and return any in-order decoded audio frames.
@@ -358,21 +511,22 @@ impl RtpMediaSession {
         self.receive_packet(RtpPacket::parse_owned(datagram)?)
     }
 
-    fn receive_packet(&mut self, packet: RtpPacket) -> Result<Vec<TransportData>> {
+    pub(crate) fn receive_packet(&mut self, packet: RtpPacket) -> Result<Vec<TransportData>> {
         match self.jitter.push(packet) {
             JitterDecision::Accepted => {}
-            JitterDecision::Duplicate | JitterDecision::Late => return Ok(Vec::new()),
+            JitterDecision::Duplicate | JitterDecision::Late | JitterDecision::Unconfirmed => {
+                return Ok(Vec::new())
+            }
         }
 
         let mut frames = Vec::new();
-        while let Some(packet) = self.jitter.pop_ready() {
-            frames.push(self.packet_to_transport_data(packet)?);
+        self.drain_ready(&mut frames)?;
+        while let Some(gap) = self.jitter.skip_gap_if_needed() {
+            self.conceal(gap, &mut frames);
+            self.drain_ready(&mut frames)?;
         }
-        if let Some(missing_sequence) = self.jitter.skip_missing_if_needed() {
-            frames.push(self.plc_transport_data(missing_sequence));
-            while let Some(packet) = self.jitter.pop_ready() {
-                frames.push(self.packet_to_transport_data(packet)?);
-            }
+        if !frames.is_empty() {
+            self.filled = 0;
         }
         Ok(frames)
     }
@@ -466,17 +620,30 @@ pub struct RtpOutboundMediaSession {
     opus: Option<OpusCodec>,
     expected_samples_per_frame: usize,
     pcm: AudioPcmPacketizer,
+    /// Conversion of the audio being queued, and whose it is.
+    resampler: Option<(Resampler, Option<TurnTag>)>,
     /// Turn-tagged audio (and end marks) waiting behind `pcm`, whole inputs
     /// in order, so one turn can be dropped (openspec:
     /// add-ai-sdk-voice-library). Untagged audio bypasses it while it is
     /// empty, as before.
     waiting: std::collections::VecDeque<Waiting>,
+    /// Samples in `waiting`.
+    waiting_samples: usize,
     /// Tags of the PCM in `pcm`.
     segments: TurnSegments,
     dropped: DroppedTurns,
     released: ReleaseTracker,
     reports: Vec<ReleaseReport>,
-    frame_duration: std::time::Duration,
+    frame_duration: Duration,
+}
+
+/// One frame of agent audio, encoded and as it was before encoding.
+#[derive(Debug)]
+pub(crate) struct OutboundFrame {
+    pub packet: RtpPacket,
+    pub pcm: SharedBuffer<f32>,
+    /// Audio in it, less than a frame at the end of speech.
+    pub duration: Duration,
 }
 
 #[derive(Debug)]
@@ -520,13 +687,40 @@ impl RtpOutboundMediaSession {
             },
             expected_samples_per_frame: samples_per_frame as usize,
             pcm: AudioPcmPacketizer::new(samples_per_frame as usize),
+            resampler: None,
             waiting: Default::default(),
+            waiting_samples: 0,
             segments: Default::default(),
             dropped: Default::default(),
             released: Default::default(),
             reports: Vec::new(),
-            frame_duration: std::time::Duration::from_millis(u64::from(frame_duration_ms)),
+            frame_duration: Duration::from_millis(u64::from(frame_duration_ms)),
         })
+    }
+
+    /// Change to another codec of the same clock rate (G.711 mu-law and
+    /// A-law) without touching what is queued.
+    pub(crate) fn switch_codec(&mut self, codec: AudioCodec, payload_type: u8) -> Result<()> {
+        if codec.clock_rate_hz() != self.codec.clock_rate_hz() || payload_type > 127 {
+            return Err(Error::Rtp(format!(
+                "cannot change a running call from {:?} to {codec:?}",
+                self.codec
+            )));
+        }
+        self.codec = codec;
+        self.packetizer.payload_type = payload_type;
+        Ok(())
+    }
+
+    /// Audio waiting to be sent.
+    pub fn queued(&self) -> Duration {
+        let samples = (self.pcm.queued_samples() + self.waiting_samples) as u64;
+        Duration::from_micros(samples * 1_000_000 / u64::from(self.codec.clock_rate_hz()))
+    }
+
+    /// Nothing was sent for `frames` frame times.
+    pub(crate) fn skip_frames(&mut self, frames: u32) {
+        self.packetizer.skip_frames(frames);
     }
 
     /// Samples of one RTP frame at the codec's clock rate.
@@ -568,8 +762,8 @@ impl RtpOutboundMediaSession {
     }
 
     /// Queue an owning input. Matching mono PCM retains its original storage.
-    /// Channel mixing computes directly into the resampled output; mono rate
-    /// conversion copies selected elements and is governed by the session policy.
+    /// Other rates are filtered and converted, which the session's copy policy
+    /// governs for mono input; the last 3 ms then wait for what follows.
     pub fn queue_audio(
         &mut self,
         samples: SharedBuffer<f32>,
@@ -597,13 +791,14 @@ impl RtpOutboundMediaSession {
         {
             return Ok(());
         }
-        let samples = prepare_pcm(
-            samples,
-            sample_rate,
-            channels,
-            self.codec.clock_rate_hz(),
-            &self.copies,
-        )?;
+        let samples = self.convert(samples, sample_rate, channels, tag.as_ref())?;
+        self.enqueue(samples, tag)
+    }
+
+    fn enqueue(&mut self, samples: SharedBuffer<f32>, tag: Option<TurnTag>) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
         if tag.is_none() && self.waiting.is_empty() {
             let count = samples.len();
             self.pcm
@@ -611,9 +806,66 @@ impl RtpOutboundMediaSession {
                 .map_err(|error| Error::Rtp(error.to_string()))?;
             self.segments.push(None, count);
         } else {
+            self.waiting_samples += samples.len();
             self.waiting.push_back(Waiting::Audio(tag, samples));
         }
         Ok(())
+    }
+
+    /// Mono audio at the codec's rate. A change of rate ends the last 3 ms of
+    /// what came before; so do the end of a chunk and of a turn.
+    fn convert(
+        &mut self,
+        samples: SharedBuffer<f32>,
+        sample_rate: u32,
+        channels: u32,
+        tag: Option<&TurnTag>,
+    ) -> Result<SharedBuffer<f32>> {
+        let channels = usize::try_from(channels)
+            .map_err(|_| Error::Rtp("PCM channel count overflow".into()))?;
+        if sample_rate == 0 || channels == 0 || samples.len() % channels != 0 {
+            return Err(Error::Rtp(
+                "invalid PCM rate, channel count or interleaved length".into(),
+            ));
+        }
+        let turn = |tag: Option<&TurnTag>| tag.map(|tag| tag.turn_id.clone());
+        let continues = self.resampler.as_ref().is_some_and(|(resampler, of)| {
+            resampler.source_rate == sample_rate && turn(of.as_ref()) == turn(tag)
+        });
+        if !continues {
+            self.finish_conversion()?;
+        }
+        let target_rate = self.codec.clock_rate_hz();
+        if sample_rate == target_rate {
+            return Ok(match channels {
+                1 => samples,
+                _ => mixed(&samples, channels).collect::<Vec<_>>().into(),
+            });
+        }
+
+        let (resampler, of) = self
+            .resampler
+            .get_or_insert_with(|| (Resampler::new(sample_rate, target_rate), None));
+        let converted = if channels == 1 {
+            let bytes = 4 * resampler.output_len(samples.len()) as u64;
+            self.copies
+                .materialize(CopyReason::VecMaterialization, bytes, || {
+                    resampler.push(samples.iter().copied())
+                })
+                .map_err(|error| Error::Rtp(error.to_string()))?
+        } else {
+            resampler.push(mixed(&samples, channels))
+        };
+        *of = tag.cloned();
+        Ok(converted.into())
+    }
+
+    /// Queue what the resampler still holds.
+    fn finish_conversion(&mut self) -> Result<()> {
+        match self.resampler.take() {
+            Some((resampler, tag)) => self.enqueue(resampler.finish().into(), tag),
+            None => Ok(()),
+        }
     }
 
     /// The tagged text chunk's audio is all queued (a `speech_end`). Once the
@@ -626,6 +878,9 @@ impl RtpOutboundMediaSession {
         {
             return;
         }
+        if let Err(error) = self.finish_conversion() {
+            tracing::warn!("end of speech lost: {error}");
+        }
         self.waiting.push_back(Waiting::End(tag));
     }
 
@@ -635,16 +890,16 @@ impl RtpOutboundMediaSession {
             match self.waiting.pop_front() {
                 Some(Waiting::Audio(tag, samples)) => {
                     let count = samples.len();
+                    self.waiting_samples -= count;
                     self.pcm
                         .append(samples, &self.copies)
                         .map_err(|error| Error::Rtp(error.to_string()))?;
                     self.segments.push(tag.as_ref(), count);
                 }
-                Some(Waiting::End(tag)) => self.released.chunk_end(
-                    tag.as_ref(),
-                    std::time::Instant::now(),
-                    &mut self.reports,
-                ),
+                Some(Waiting::End(tag)) => {
+                    self.released
+                        .chunk_end(tag.as_ref(), Instant::now(), &mut self.reports)
+                }
                 None => break,
             }
         }
@@ -657,25 +912,50 @@ impl RtpOutboundMediaSession {
     /// A packet counts as released for its turn when it is taken here: the
     /// caller's paced loop sends it next.
     pub fn next_audio_packet(&mut self) -> Result<Option<RtpPacket>> {
+        Ok(self.next_frame(false)?.map(|frame| frame.packet))
+    }
+
+    /// The next frame to send. With `finish`, a last piece of audio shorter
+    /// than a frame is sent too, filled up with silence, instead of waiting
+    /// for more to follow it.
+    pub(crate) fn next_frame(&mut self, finish: bool) -> Result<Option<OutboundFrame>> {
         self.feed()?;
-        let frame = self
-            .pcm
-            .next_frame()
-            .map_err(|error| Error::Rtp(error.to_string()))?;
-        let Some(frame) = frame else {
-            self.released
-                .drained(std::time::Instant::now(), &mut self.reports);
+        if finish && self.pcm.queued_samples() == 0 && self.resampler.is_some() {
+            // Nothing follows at the moment: this was the end of it.
+            self.finish_conversion()?;
+            self.feed()?;
+        }
+        let frame = if finish {
+            self.pcm.finish()
+        } else {
+            self.pcm
+                .next_frame()
+                .map(|frame| frame.map(|pcm| (pcm, self.expected_samples_per_frame)))
+        }
+        .map_err(|error| Error::Rtp(error.to_string()))?;
+        let Some((pcm, real)) = frame else {
+            self.released.drained(Instant::now(), &mut self.reports);
             return Ok(None);
         };
-        let tag = self.segments.take(frame.len());
-        let packet = self.packetize_audio_frame(&frame)?;
-        self.released.frame_written(
-            tag.as_ref(),
-            self.frame_duration,
-            std::time::Instant::now(),
-            &mut self.reports,
-        );
-        Ok(Some(packet))
+        let tag = self.segments.take(real);
+        let packet = self.packetize_audio_frame(&pcm)?;
+        let duration = if real == self.expected_samples_per_frame {
+            self.frame_duration
+        } else {
+            Duration::from_micros(real as u64 * 1_000_000 / u64::from(self.codec.clock_rate_hz()))
+        };
+        self.released
+            .frame_written(tag.as_ref(), duration, Instant::now(), &mut self.reports);
+        Ok(Some(OutboundFrame {
+            packet,
+            pcm,
+            duration,
+        }))
+    }
+
+    /// Serialize a packet under the session policy.
+    pub(crate) fn serialize(&self, packet: &RtpPacket) -> Result<Vec<u8>> {
+        packet.write_with_context(&self.copies)
     }
 
     /// Targeted flush for this call: drop the queued audio of `turn_id`
@@ -699,13 +979,15 @@ impl RtpOutboundMediaSession {
             Waiting::End(tag) if of_turn(tag) => false,
             _ => true,
         });
+        self.waiting_samples -= dropped;
+        self.resampler.take_if(|(_, tag)| of_turn(tag));
         if self.segments.has_turn(turn_id) {
             dropped += self.pcm.queued_samples();
             self.pcm.clear();
             self.segments.clear();
         }
         self.released
-            .flushed(Some(turn_id), std::time::Instant::now(), &mut self.reports);
+            .flushed(Some(turn_id), Instant::now(), &mut self.reports);
         dropped
     }
 
@@ -738,60 +1020,20 @@ impl RtpOutboundMediaSession {
     /// Discard incomplete or rejected audio and release its retained owners.
     pub fn clear_pending_audio(&mut self) {
         self.pcm.clear();
+        self.resampler = None;
         self.waiting.clear();
+        self.waiting_samples = 0;
         self.segments.clear();
         self.released
-            .flushed(None, std::time::Instant::now(), &mut self.reports);
+            .flushed(None, Instant::now(), &mut self.reports);
     }
 }
 
-fn prepare_pcm(
-    samples: SharedBuffer<f32>,
-    source_rate: u32,
-    channels: u32,
-    target_rate: u32,
-    copies: &CopyContext,
-) -> Result<SharedBuffer<f32>> {
-    let channels =
-        usize::try_from(channels).map_err(|_| Error::Rtp("PCM channel count overflow".into()))?;
-    if source_rate == 0 || target_rate == 0 || channels == 0 || samples.len() % channels != 0 {
-        return Err(Error::Rtp(
-            "invalid PCM rate, channel count or interleaved length".into(),
-        ));
-    }
-    if channels == 1 && source_rate == target_rate {
-        return Ok(samples);
-    }
-    let frames = samples.len() / channels;
-    let output_len =
-        usize::try_from((frames as u128 * u128::from(target_rate)) / u128::from(source_rate))
-            .map_err(|_| Error::Rtp("resampled PCM length overflow".into()))?;
-    let generate = || {
-        (0..output_len)
-            .map(|index| {
-                let frame =
-                    ((index as u128 * u128::from(source_rate)) / u128::from(target_rate)) as usize;
-                let start = frame * channels;
-                if channels == 1 {
-                    samples[start]
-                } else {
-                    samples[start..start + channels].iter().sum::<f32>() / channels as f32
-                }
-            })
-            .collect::<Vec<f32>>()
-    };
-    let output = if channels == 1 {
-        let bytes = u64::try_from(output_len)
-            .ok()
-            .and_then(|len| len.checked_mul(4))
-            .ok_or_else(|| Error::Rtp("resampled PCM byte length overflow".into()))?;
-        copies
-            .materialize(CopyReason::VecMaterialization, bytes, generate)
-            .map_err(|error| Error::Rtp(error.to_string()))?
-    } else {
-        generate()
-    };
-    Ok(output.into())
+/// Mono audio of an output, frame by frame.
+fn mixed(samples: &[f32], channels: usize) -> impl Iterator<Item = f32> + '_ {
+    samples
+        .chunks_exact(channels)
+        .map(move |frame| frame.iter().sum::<f32>() / channels as f32)
 }
 
 impl RtpPortLease {
@@ -808,8 +1050,9 @@ impl RtpPortLease {
 
 impl Drop for RtpPortLease {
     fn drop(&mut self) {
-        if let Ok(mut allocated) = self.allocated.lock() {
-            allocated.remove(&self.port);
+        if let Ok(mut state) = self.ports.lock() {
+            state.in_use.remove(&self.port);
+            state.released.insert(self.port, Instant::now());
         }
     }
 }
@@ -1055,5 +1298,130 @@ mod tests {
         assert!(frames
             .iter()
             .any(|frame| frame.metadata.get("telephony.plc").is_some()));
+    }
+
+    #[test]
+    fn caller_audio_goes_on_after_the_sequence_wraps() {
+        let mut codecs = CodecMap::default();
+        codecs.insert(0, AudioCodec::Pcmu).unwrap();
+        let mut session = RtpMediaSession::new(
+            "call".into(),
+            "caller".into(),
+            ParticipantRole::User,
+            codecs,
+            4,
+        );
+        let mut packetizer = RtpPacketizer::new(0, 7, 60_000, 0, 160).unwrap();
+        // 50 minutes of 20 ms packets, two wraps.
+        for index in 0..150_000 {
+            let datagram = packetizer.packetize(vec![0xff; 160]).write();
+            let frames = session.receive_datagram(&datagram).unwrap();
+            assert_eq!(frames.len(), 1, "packet {index}");
+        }
+    }
+
+    #[test]
+    fn a_port_is_not_reused_right_after_its_call() {
+        let allocator = RtpPortAllocator::new(20_000, 20_005).unwrap();
+        let first = allocator.allocate().unwrap();
+        assert_eq!(first.port(), 20_000);
+        drop(first);
+        // The last caller may still be sending to 20000.
+        let second = allocator.allocate().unwrap();
+        let third = allocator.allocate().unwrap();
+        assert_eq!((second.port(), third.port()), (20_002, 20_004));
+        // With nothing else free it is better than refusing the call.
+        assert_eq!(allocator.allocate().unwrap().port(), 20_000);
+        let _held = (second, third);
+    }
+
+    #[test]
+    fn queued_audio_is_counted_and_a_short_tail_is_sent() {
+        let mut session = RtpOutboundMediaSession::new(AudioCodec::Pcmu, 0, 1, 0, 0, 20).unwrap();
+        let queue = |session: &mut RtpOutboundMediaSession, turn: &str, samples: usize| {
+            session
+                .queue_audio_tagged(
+                    vec![0.1f32; samples].into(),
+                    8_000,
+                    1,
+                    Some(TurnTag::new(turn, 0)),
+                )
+                .unwrap();
+        };
+        queue(&mut session, "t", 200);
+        queue(&mut session, "u", 800);
+        assert_eq!(session.queued(), Duration::from_millis(125));
+        assert_eq!(session.flush_turn("u", false), 800);
+        assert_eq!(session.queued(), Duration::from_millis(25));
+
+        assert!(session.next_frame(true).unwrap().is_some());
+        // 5 ms are left: not a frame, but the end of the speech.
+        assert!(session.next_frame(false).unwrap().is_none());
+        let tail = session.next_frame(true).unwrap().unwrap();
+        assert_eq!(tail.duration, Duration::from_millis(5));
+        assert_eq!(tail.pcm.len(), 160);
+        assert_eq!(tail.pcm[40..], [0.0; 120]);
+        assert!(session.next_frame(true).unwrap().is_none());
+        assert_eq!(session.queued(), Duration::ZERO);
+        let released = session
+            .take_release_reports("m")
+            .iter()
+            .filter(|report| report.turn_id == "t")
+            .map(|report| report.released_ms)
+            .max();
+        assert_eq!(released, Some(25));
+    }
+
+    #[test]
+    fn a_gap_already_filled_with_silence_is_not_concealed_again() {
+        let mut codecs = CodecMap::default();
+        codecs.insert(0, AudioCodec::Pcmu).unwrap();
+        let mut session = RtpMediaSession::new(
+            "call".into(),
+            "caller".into(),
+            ParticipantRole::User,
+            codecs,
+            1,
+        )
+        .with_payload_types(0, Some(101));
+        let mut packetizer = RtpPacketizer::new(0, 7, 1, 0, 160).unwrap();
+        let mut next = |lost: u16| {
+            for _ in 0..lost {
+                packetizer.packetize(vec![0xff; 160]);
+            }
+            packetizer.packetize(vec![0xff; 160]).write()
+        };
+        assert_eq!(session.receive_datagram(&next(0)).unwrap().len(), 1);
+        for _ in 0..3 {
+            session.fill_frame();
+        }
+        // Five lost, three of them already filled.
+        assert_eq!(session.receive_datagram(&next(5)).unwrap().len(), 2 + 1);
+        assert_eq!(session.receive_datagram(&next(5)).unwrap().len(), 5 + 1);
+    }
+
+    #[test]
+    fn digit_packets_leave_no_gap_and_no_audio() {
+        let mut codecs = CodecMap::default();
+        codecs.insert(0, AudioCodec::Pcmu).unwrap();
+        let mut session = RtpMediaSession::new(
+            "call".into(),
+            "caller".into(),
+            ParticipantRole::User,
+            codecs,
+            4,
+        )
+        .with_payload_types(0, Some(101));
+        let mut packetizer = RtpPacketizer::new(0, 7, 1, 0, 160).unwrap();
+        let mut frames = 0;
+        for index in 0..10 {
+            let mut packet = packetizer.packetize(vec![5, 10, 0, 160]);
+            if (3..6).contains(&index) {
+                packet.info.payload_type = 101;
+            }
+            frames += session.receive_datagram(&packet.write()).unwrap().len();
+        }
+        assert_eq!(frames, 7);
+        assert_eq!(session.jitter_stats().lost, 0);
     }
 }

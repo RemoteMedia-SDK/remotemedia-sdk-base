@@ -284,35 +284,29 @@ fn pcm_fragment_assembly_is_counted_and_strict_failure_keeps_queue_until_clear()
 
 #[test]
 fn pcm_conversion_averages_channels_and_accounts_mono_resampling() {
-    let strict = CopyContext::new(CopyPolicy::RequireZeroCopy, "pcm-convert");
+    let session = |policy| {
+        RtpOutboundMediaSession::new(AudioCodec::Pcmu, 0, 1, 1, 0, 20)
+            .unwrap()
+            .with_copy_context(CopyContext::new(policy, "pcm-convert"))
+    };
+    let mut strict = session(CopyPolicy::RequireZeroCopy);
     let stereo: SharedBuffer<f32> = vec![1., 3., 2., 4., 5., 7., 6., 8.].into();
-    assert_eq!(
-        &*prepare_pcm(stereo.clone(), 8000, 2, 8000, &strict).unwrap(),
-        &[2., 3., 6., 7.]
-    );
-    assert_eq!(
-        &*prepare_pcm(stereo, 16000, 2, 8000, &strict).unwrap(),
-        &[2., 6.]
-    );
-    let mono: SharedBuffer<f32> = vec![1., 2., 3., 4.].into();
-    assert!(prepare_pcm(mono.clone(), 16000, 1, 8000, &strict).is_err());
-    assert_eq!(
-        counts(&strict, CopyReason::VecMaterialization).rejected_bytes,
-        8
-    );
-    let allow = CopyContext::new(CopyPolicy::AllowCopies, "pcm-resample");
-    assert_eq!(
-        &*prepare_pcm(mono.clone(), 16000, 1, 8000, &allow).unwrap(),
-        &[1., 3.]
-    );
-    assert_eq!(
-        &*prepare_pcm(mono, 4000, 1, 8000, &allow).unwrap(),
-        &[1., 1., 2., 2., 3., 3., 4., 4.]
-    );
-    assert_eq!(
-        counts(&allow, CopyReason::VecMaterialization).copied_bytes,
-        40
-    );
+    let mixed = strict.convert(stereo.clone(), 8000, 2, None).unwrap();
+    assert_eq!(&*mixed, &[2., 3., 6., 7.]);
+    assert!(strict.convert(stereo, 16000, 2, None).is_ok());
+    let mono: SharedBuffer<f32> = vec![0.5; 480].into();
+    assert!(strict.convert(mono.clone(), 16000, 1, None).is_err());
+
+    // A minute of 24 kHz speech in pieces is a minute on the line.
+    let mut allow = session(CopyPolicy::AllowCopies);
+    let mut samples = 0;
+    for _ in 0..3000 {
+        samples += allow.convert(mono.clone(), 24000, 1, None).unwrap().len();
+    }
+    let copied = counts(&allow.copies, CopyReason::VecMaterialization).copied_bytes;
+    assert_eq!(copied, 4 * samples as u64);
+    allow.finish_conversion().unwrap();
+    assert_eq!(samples + allow.pcm.queued_samples(), 480_000);
 }
 
 #[test]

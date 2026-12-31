@@ -1,6 +1,6 @@
 //! Configuration for the SIP/RTP telephony transport.
 
-use crate::{Error, Result};
+use crate::{Error, Result, SessionScope};
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, ToSocketAddrs};
 
@@ -16,6 +16,9 @@ const DEFAULT_MAX_SIP_DATAGRAM_BYTES: usize = 65_507;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 10;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: u64 = 60;
 const DEFAULT_RATE_LIMIT_BAN_DURATION_SECONDS: u64 = 300;
+
+const DEFAULT_MEDIA_TIMEOUT_MS: u32 = 30_000;
+const DEFAULT_MAX_QUEUED_AUDIO_MS: u32 = 120_000;
 
 /// Peer access control mode for SIP connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +138,7 @@ pub struct HermesToolConfig {
 
 /// Top-level telephony transport configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelephonyTransportConfig {
     /// Address for the SIP listener.
     pub sip_bind_address: String,
@@ -170,9 +174,21 @@ pub struct TelephonyTransportConfig {
     pub rate_limit: SipRateLimitConfig,
     /// Enable SIPREC mirrored-call ingestion.
     pub enable_siprec: bool,
-    /// Optional logical key for sharing one core pipeline session across transports.
+    /// Put every call into the one pipeline session with this key, for
+    /// conferences and for sharing a session with other transports: all of
+    /// its members hear the same outputs. Unset (the default), each call has
+    /// a private session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_session_key: Option<String>,
+    /// End a call when no audio came from the caller for this long; `0` never
+    /// does. Not counted while the caller has the call on hold.
+    pub media_timeout_ms: u32,
+    /// Agent audio queued for one call before the pipeline has to wait.
+    pub max_queued_audio_ms: u32,
+    /// Addresses or ranges a caller's audio may come from besides the one in
+    /// its SDP and the one it signals from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_media_peers: Vec<String>,
     /// Conference and media-injection behavior.
     pub conference: ConferenceConfig,
     /// Optional Hermes tool gateway integration.
@@ -199,6 +215,9 @@ impl Default for TelephonyTransportConfig {
             rate_limit: SipRateLimitConfig::default(),
             enable_siprec: false,
             shared_session_key: None,
+            media_timeout_ms: DEFAULT_MEDIA_TIMEOUT_MS,
+            max_queued_audio_ms: DEFAULT_MAX_QUEUED_AUDIO_MS,
+            trusted_media_peers: Vec::new(),
             conference: ConferenceConfig::default(),
             hermes: None,
         }
@@ -206,6 +225,15 @@ impl Default for TelephonyTransportConfig {
 }
 
 impl TelephonyTransportConfig {
+    /// The engine session of a call: its own, unless the configuration names
+    /// one for all calls.
+    pub fn session_scope(&self) -> SessionScope {
+        match self.shared_session_key.as_deref() {
+            Some(key) if !key.is_empty() => SessionScope::Shared(key.to_string()),
+            _ => SessionScope::Private,
+        }
+    }
+
     /// Build a config using a generic transport server bind address.
     pub fn from_bind_address(address: impl Into<String>) -> Self {
         Self {
@@ -300,6 +328,14 @@ impl TelephonyTransportConfig {
                 "max_sip_datagram_bytes must be at least 512".to_string(),
             ));
         }
+
+        if self.max_queued_audio_ms < 1_000 {
+            return Err(Error::InvalidConfig(
+                "max_queued_audio_ms must be at least 1000".to_string(),
+            ));
+        }
+
+        crate::access::parse_ranges(&self.trusted_media_peers)?;
 
         if self.rate_limit.enabled {
             if self.rate_limit.max_requests_per_window == 0 {
