@@ -2301,16 +2301,23 @@ async fn next_hop_addr(uri: &str, default_port: u16, peer: SocketAddr) -> Option
         Ok(ip) => Some(SocketAddr::new(ip, port)).filter(|_| !ip.is_unspecified()),
         Err(_) => {
             let lookup = tokio::net::lookup_host((host.as_str(), port));
-            tokio::time::timeout(Duration::from_secs(2), lookup)
+            let found = tokio::time::timeout(Duration::from_secs(2), lookup)
                 .await
                 .ok()?
-                .ok()?
-                .next()
+                .ok()?;
+            nearest(found, peer.ip())
         }
     }?;
     // The caller may have named an address behind its NAT.
     let unreachable = is_private(addr.ip()) && !is_private(peer.ip());
     Some(if unreachable { peer } else { addr })
+}
+
+/// Of the addresses of a name, the one the caller uses, or else one of the
+/// same family: a socket for IPv4 cannot send to IPv6, and the caller may not
+/// listen on both.
+fn nearest(addrs: impl Iterator<Item = SocketAddr>, peer: IpAddr) -> Option<SocketAddr> {
+    addrs.min_by_key(|addr| (addr.ip() != peer, addr.is_ipv4() != peer.is_ipv4()))
 }
 
 fn is_private(ip: IpAddr) -> bool {
@@ -2324,5 +2331,29 @@ fn is_private(ip: IpAddr) -> bool {
                 || (a == 100 && b & 0xc0 == 64)
         }
         IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest;
+
+    #[test]
+    fn a_name_with_several_addresses_leads_to_the_one_the_caller_uses() {
+        let pick = |addrs: &[&str], peer: &str| {
+            let addrs = addrs.iter().map(|addr| addr.parse().unwrap());
+            nearest(addrs, peer.parse().unwrap()).map(|addr| addr.to_string())
+        };
+        let both = ["[2001:db8::1]:5061", "192.0.2.1:5061", "192.0.2.2:5061"];
+        for (peer, expected) in [
+            ("192.0.2.2", "192.0.2.2:5061"),
+            // Calls from one address, is called on another.
+            ("198.51.100.1", "192.0.2.1:5061"),
+            ("2001:db8::9", "[2001:db8::1]:5061"),
+        ] {
+            assert_eq!(pick(&both, peer).as_deref(), Some(expected));
+        }
+        assert_eq!(pick(&both[..1], "192.0.2.1").as_deref(), Some(both[0]));
+        assert_eq!(pick(&[], "192.0.2.1"), None);
     }
 }
