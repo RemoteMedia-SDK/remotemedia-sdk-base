@@ -553,6 +553,12 @@ impl PeerClient {
         &self.answered
     }
 
+    /// The peer connection, for a test that opens a channel of its own.
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> &Arc<RTCPeerConnection> {
+        &self.rtc
+    }
+
     /// Whether the pipeline data channel is open.
     pub fn data_channel_open(&self) -> bool {
         self.channel_open.load(Ordering::SeqCst)

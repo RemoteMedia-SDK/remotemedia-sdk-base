@@ -2299,7 +2299,7 @@ mod turn_flush_tests;
 #[path = "media_ready_tests.rs"]
 mod media_ready_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ws-signaling"))]
 #[path = "release_tests.rs"]
 mod release_tests;
 

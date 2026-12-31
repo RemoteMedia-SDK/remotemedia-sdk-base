@@ -111,5 +111,5 @@ name = "video_integration_test"
 required-features = ["video"]
 
 [[test]]
-name = "peer_departure_test"
+name = "open_files_test"
 required-features = ["ws-signaling"]

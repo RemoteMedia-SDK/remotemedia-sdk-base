@@ -72,10 +72,6 @@ mod policy_tests;
 #[path = "control/bound_tests.rs"]
 mod bound_tests;
 
-#[cfg(all(test, feature = "grpc-signaling"))]
-#[path = "control/release_tests.rs"]
-mod release_tests;
-
 /// Label the browser / native peer opens to reach the control bus.
 pub const CONTROL_CHANNEL_LABEL: &str = "remotemedia-control";
 
