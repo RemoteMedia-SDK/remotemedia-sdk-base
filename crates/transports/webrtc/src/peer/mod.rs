@@ -7,6 +7,8 @@ pub mod lifecycle;
 pub mod manager;
 pub mod scanner;
 
+#[cfg(feature = "grpc-signaling")]
+mod client_connection;
 #[cfg(any(feature = "grpc-signaling", feature = "ws-signaling"))]
 mod data_channel_ingress;
 
@@ -25,6 +27,8 @@ pub use lifecycle::{
 };
 pub use manager::{PeerInfo, PeerManager};
 
+#[cfg(feature = "grpc-signaling")]
+pub(crate) use client_connection::ClientConnection;
 #[cfg(any(feature = "grpc-signaling", feature = "ws-signaling"))]
 pub(crate) use data_channel_ingress::{decode_pipeline_input, END_OF_INPUT_ACTION};
 #[cfg(any(feature = "grpc-signaling", feature = "ws-signaling"))]

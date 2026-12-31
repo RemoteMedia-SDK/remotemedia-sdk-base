@@ -44,7 +44,7 @@ use remotemedia_core::transport::session_control::{
 };
 
 #[cfg(feature = "grpc-signaling")]
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 #[cfg(feature = "grpc-signaling")]
 use std::time::Duration;
 #[cfg(feature = "grpc-signaling")]
@@ -71,6 +71,10 @@ mod policy_tests;
 #[cfg(all(test, feature = "grpc-signaling"))]
 #[path = "control/bound_tests.rs"]
 mod bound_tests;
+
+#[cfg(all(test, feature = "grpc-signaling"))]
+#[path = "control/release_tests.rs"]
+mod release_tests;
 
 /// Label the browser / native peer opens to reach the control bus.
 pub const CONTROL_CHANNEL_LABEL: &str = "remotemedia-control";
@@ -169,8 +173,10 @@ async fn attach(data_channel: Arc<RTCDataChannel>, target: Target) {
     let (out_tx, out_rx) = mpsc::channel::<Outbound>(OUTBOUND_EVENT_CAPACITY);
 
     // Serialize owning events directly into their final protobuf allocation,
-    // then write it to the data channel.
-    let dc_for_sender = Arc::clone(&data_channel);
+    // then write it to the data channel. The peer connection owns the
+    // channel, and the channel owns its handlers and with them the queue:
+    // neither the sender nor a handler may keep the channel.
+    let dc_for_sender = Arc::downgrade(&data_channel);
     tokio::spawn(async move {
         run_outbound_loop(dc_for_sender, out_rx).await;
     });
@@ -188,15 +194,18 @@ async fn attach(data_channel: Arc<RTCDataChannel>, target: Target) {
     let forwarders_cb = Arc::clone(&forwarders);
     let out_tx_cb = out_tx.clone();
     let target_cb = Arc::clone(&target);
-    let dc_for_msg = Arc::clone(&data_channel);
+    let dc_for_msg = Arc::downgrade(&data_channel);
 
     data_channel.on_message(Box::new(move |msg: DataChannelMessage| {
         let state = Arc::clone(&state_cb);
         let forwarders = Arc::clone(&forwarders_cb);
         let out_tx = out_tx_cb.clone();
         let target = Arc::clone(&target_cb);
-        let dc = Arc::clone(&dc_for_msg);
+        let dc = dc_for_msg.clone();
         Box::pin(async move {
+            let Some(dc) = dc.upgrade() else {
+                return;
+            };
             let frame = match ControlFrame::decode(msg.data) {
                 Ok(f) => f,
                 Err(e) => {
@@ -258,7 +267,7 @@ enum AttachState {
 }
 
 #[cfg(feature = "grpc-signaling")]
-async fn run_outbound_loop(dc: Arc<RTCDataChannel>, mut rx: mpsc::Receiver<Outbound>) {
+async fn run_outbound_loop(dc: Weak<RTCDataChannel>, mut rx: mpsc::Receiver<Outbound>) {
     while let Some(ev) = rx.recv().await {
         let buf = match ev.encode() {
             Ok(bytes) => bytes,
@@ -269,13 +278,18 @@ async fn run_outbound_loop(dc: Arc<RTCDataChannel>, mut rx: mpsc::Receiver<Outbo
                     .expect("metadata error event")
             }
         };
+        let Some(dc) = dc.upgrade() else {
+            return;
+        };
         if let Err(e) = dc.send(&buf).await {
             tracing::warn!("control: data-channel send failed: {e}");
             break;
         }
     }
     // Receiver closed — best-effort close the data channel.
-    let _ = dc.close().await;
+    if let Some(dc) = dc.upgrade() {
+        let _ = dc.close().await;
+    }
 }
 
 #[cfg(feature = "grpc-signaling")]

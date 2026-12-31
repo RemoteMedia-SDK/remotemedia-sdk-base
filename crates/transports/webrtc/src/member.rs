@@ -40,6 +40,7 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 
 use crate::channels::{DataChannelMessage, DataChannelReassembler};
+use crate::peer::ClientConnection;
 use crate::{Error, Result};
 
 /// Label of the member's pipeline data channel (the browser client's).
@@ -95,7 +96,7 @@ pub enum MemberEvent {
 /// See the module documentation.
 pub struct MemberPeer {
     peer_id: String,
-    rtc: Arc<RTCPeerConnection>,
+    rtc: ClientConnection,
     channel: Arc<RTCDataChannel>,
     events: Mutex<mpsc::Receiver<MemberEvent>>,
     signalling: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -227,7 +228,7 @@ impl MemberPeer {
             .map(str::to_string)
             .unwrap_or(peer_id);
 
-        let rtc = Arc::new(
+        let rtc = ClientConnection::from(
             webrtc::api::APIBuilder::new()
                 .build()
                 .new_peer_connection(RTCConfiguration {
@@ -448,12 +449,6 @@ impl Drop for MemberPeer {
             if let Some(task) = task.take() {
                 task.abort();
             }
-        }
-        let rtc = Arc::clone(&self.rtc);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = rtc.close().await;
-            });
         }
     }
 }

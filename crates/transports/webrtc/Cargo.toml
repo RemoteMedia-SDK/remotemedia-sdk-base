@@ -109,3 +109,7 @@ multiprocess = ["remotemedia-core/multiprocess"]
 [[test]]
 name = "video_integration_test"
 required-features = ["video"]
+
+[[test]]
+name = "peer_departure_test"
+required-features = ["ws-signaling"]

@@ -40,6 +40,7 @@ use webrtc::track::track_remote::TrackRemote;
 
 use crate::generated::DataBuffer;
 use crate::media::audio::{AudioDecoder, AudioEncoder, AudioEncoderConfig};
+use crate::peer::ClientConnection;
 use crate::{Error, Result};
 
 /// The peer id the server answers as.
@@ -327,7 +328,7 @@ impl PeerClient {
         // gathers no loopback candidates.
         let mut settings = SettingEngine::default();
         settings.set_network_types(vec![webrtc::ice::network_type::NetworkType::Udp4]);
-        let rtc = Arc::new(
+        let rtc = ClientConnection::from(
             APIBuilder::new()
                 .with_media_engine(media)
                 .with_setting_engine(settings)
@@ -520,7 +521,7 @@ impl PeerClient {
 
         Ok(Self {
             peer_id: options.peer_id,
-            rtc,
+            rtc: rtc.release(),
             channel,
             audio_out,
             video_out,
