@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, ToSocketAddrs};
 
 const DEFAULT_SIP_BIND_ADDRESS: &str = "0.0.0.0:5060";
+const DEFAULT_TLS_BIND_ADDRESS: &str = "0.0.0.0:5061";
 const DEFAULT_RTP_PORT_START: u16 = 16_384;
 const DEFAULT_RTP_PORT_END: u16 = 32_767;
 const DEFAULT_JITTER_BUFFER_MS: u16 = 60;
@@ -60,6 +61,61 @@ impl Default for SipRateLimitConfig {
             enabled: false,
         }
     }
+}
+
+/// The TLS listener for SIP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SipTlsConfig {
+    /// Address it listens at.
+    #[serde(default = "default_tls_bind_address")]
+    pub bind_address: String,
+    /// Certificate chain, PEM. A renewed file is taken over within a minute.
+    pub cert_path: String,
+    /// Its private key, PEM.
+    pub key_path: String,
+    /// Authorities (PEM) that the certificate of a caller is checked with
+    /// when we have to connect to it: it closed the connection it called on.
+    /// The public ones if not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_path: Option<String>,
+}
+
+impl SipTlsConfig {
+    /// Listen on port 5061 with this certificate.
+    pub fn new(cert_path: impl Into<String>, key_path: impl Into<String>) -> Self {
+        Self {
+            bind_address: default_tls_bind_address(),
+            cert_path: cert_path.into(),
+            key_path: key_path.into(),
+            ca_path: None,
+        }
+    }
+}
+
+fn default_tls_bind_address() -> String {
+    DEFAULT_TLS_BIND_ADDRESS.to_string()
+}
+
+/// Whether calls must be encrypted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encryption {
+    /// As the caller wants it: an offer of SRTP is answered with SRTP, one of
+    /// plain RTP with plain RTP.
+    #[default]
+    Optional,
+    /// SIP over TLS and SRTP, both; anything else is refused.
+    Required,
+}
+
+/// What applies to the calls of one trunk instead of the general setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkConfig {
+    /// Addresses or ranges it signals from. The first trunk that has the
+    /// address counts.
+    pub peers: Vec<String>,
+    /// Whether its calls must be encrypted.
+    pub encryption: Encryption,
 }
 
 /// Audio codecs supported by the telephony transport.
@@ -189,6 +245,15 @@ pub struct TelephonyTransportConfig {
     /// its SDP and the one it signals from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_media_peers: Vec<String>,
+    /// SIP over TLS, next to SIP over UDP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<SipTlsConfig>,
+    /// Whether calls must be encrypted, where `trunks` does not say so.
+    #[serde(default)]
+    pub encryption: Encryption,
+    /// Settings of single trunks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trunks: Vec<TrunkConfig>,
     /// Conference and media-injection behavior.
     pub conference: ConferenceConfig,
     /// Optional Hermes tool gateway integration.
@@ -218,6 +283,9 @@ impl Default for TelephonyTransportConfig {
             media_timeout_ms: DEFAULT_MEDIA_TIMEOUT_MS,
             max_queued_audio_ms: DEFAULT_MAX_QUEUED_AUDIO_MS,
             trusted_media_peers: Vec::new(),
+            tls: None,
+            encryption: Encryption::Optional,
+            trunks: Vec::new(),
             conference: ConferenceConfig::default(),
             hermes: None,
         }
@@ -336,6 +404,27 @@ impl TelephonyTransportConfig {
         }
 
         crate::access::parse_ranges(&self.trusted_media_peers)?;
+
+        if let Some(tls) = &self.tls {
+            parse_socket_addr(&tls.bind_address, "tls.bind_address")?;
+        }
+        for trunk in &self.trunks {
+            if crate::access::parse_ranges(&trunk.peers)?.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "a trunk needs at least one peer".to_string(),
+                ));
+            }
+        }
+        let required = |encryption| encryption == Encryption::Required;
+        if self.tls.is_none()
+            && (required(self.encryption)
+                || self.trunks.iter().any(|trunk| required(trunk.encryption)))
+        {
+            return Err(Error::InvalidConfig(
+                "encryption is required, but there is no tls section to receive calls with"
+                    .to_string(),
+            ));
+        }
 
         if self.rate_limit.enabled {
             if self.rate_limit.max_requests_per_window == 0 {

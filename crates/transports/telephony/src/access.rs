@@ -1,6 +1,8 @@
 //! Who may signal to this transport, and how often.
 
-use crate::{Error, Result, SipAccessMode, SipRateLimitConfig, TelephonyTransportConfig};
+use crate::{
+    Encryption, Error, Result, SipAccessMode, SipRateLimitConfig, TelephonyTransportConfig,
+};
 use dashmap::DashMap;
 use ipnet::IpNet;
 use std::net::{IpAddr, SocketAddr};
@@ -78,6 +80,34 @@ impl AccessControl {
                 .iter()
                 .any(|&request| now.duration_since(request) < window),
         });
+    }
+}
+
+/// Who must encrypt.
+pub(crate) struct EncryptionRules {
+    trunks: Vec<(Vec<IpNet>, Encryption)>,
+    otherwise: Encryption,
+}
+
+impl EncryptionRules {
+    pub fn new(config: &TelephonyTransportConfig) -> Result<Self> {
+        let trunks: Result<_> = config
+            .trunks
+            .iter()
+            .map(|trunk| Ok((parse_ranges(&trunk.peers)?, trunk.encryption)))
+            .collect();
+        Ok(Self {
+            trunks: trunks?,
+            otherwise: config.encryption,
+        })
+    }
+
+    pub fn required(&self, peer: IpAddr) -> bool {
+        let trunk = self
+            .trunks
+            .iter()
+            .find(|(peers, _)| peers.iter().any(|range| range.contains(&peer)));
+        trunk.map_or(self.otherwise, |(_, encryption)| *encryption) == Encryption::Required
     }
 }
 

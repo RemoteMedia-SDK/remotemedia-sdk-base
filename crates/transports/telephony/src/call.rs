@@ -19,6 +19,15 @@ pub(crate) const EVENT_CAPACITY: usize = 256;
 /// The same key by RTP and by SIP INFO within this time is one press.
 const SAME_PRESS: Duration = Duration::from_millis(500);
 
+/// What of a call is encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallEncryption {
+    /// The caller signals over TLS.
+    pub signalling: bool,
+    /// The audio is SRTP. It then stays so for the whole call.
+    pub media: bool,
+}
+
 /// What the caller's INVITE said.
 #[derive(Debug, Clone)]
 pub struct CallInfo {
@@ -39,6 +48,8 @@ pub struct CallInfo {
     pub peer: SocketAddr,
     /// When it came.
     pub received_at: SystemTime,
+    /// What of the call is encrypted.
+    pub encryption: CallEncryption,
     /// Every header in order, names in lower case.
     pub headers: Vec<(String, String)>,
 }

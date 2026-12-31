@@ -17,18 +17,28 @@ remotemedia-core = { package = "remotemedia-sdk-base", path = "../../..", defaul
 remotemedia-types = { git = "https://github.com/RemoteMedia-SDK/remotemedia-plugin-sdk", rev = "3be71019c3ebf9bd6dc932e3cd1faf64bdb78f41" }
 
 async-trait = { workspace = true }
+base64 = { workspace = true }
 dashmap = { workspace = true }
 ipnet = { workspace = true }
 rand = { workspace = true }
+# TLS and SRTP for encrypted trunks.
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+socket2 = "0.6"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
+webpki-roots = "1"
+webrtc-srtp = "0.16"
 opus = { git = "https://github.com/DCNick3/opus-rs.git", branch = "unsafe-libopus", default-features = false, features = ["unsafe-libopus-backend"] }
 
 [dev-dependencies]
+rcgen = "0.13"
+rtp = "0.14"
+tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-test = { workspace = true }
 

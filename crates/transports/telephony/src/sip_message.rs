@@ -15,13 +15,22 @@ pub(crate) enum StartLine {
     Response { code: u16 },
 }
 
-/// A parsed SIP message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A parsed SIP message. Not for logs as it is: the body can hold media keys.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SipMessage {
     pub start: StartLine,
     /// Lower-case full names (compact forms expanded) and values, in order.
     pub headers: Vec<(String, String)>,
     pub body: String,
+}
+
+impl std::fmt::Debug for SipMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SipMessage")
+            .field("start", &self.start)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SipMessage {
@@ -48,7 +57,7 @@ impl SipMessage {
             }
             let (name, value) = line
                 .split_once(':')
-                .ok_or_else(|| Error::Sip(format!("invalid SIP header line: {line:?}")))?;
+                .ok_or_else(|| Error::Sip("invalid SIP header line".into()))?;
             headers.push((full_name(name), value.trim().to_string()));
         }
 
@@ -273,21 +282,26 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Host and port of a SIP URI, port 5060 when it names none.
-pub(crate) fn host_port(uri: &str) -> Option<(String, u16)> {
+pub(crate) fn is_sips(uri: &str) -> bool {
+    uri.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("sips:"))
+}
+
+/// Host and port of a SIP URI.
+pub(crate) fn host_port(uri: &str, default_port: u16) -> Option<(String, u16)> {
     let rest = uri.split_once(':').map_or(uri, |(_, rest)| rest);
     let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
     let host = rest.split([';', '?', '>']).next()?.trim();
-    split_host_port(host)
+    split_host_port(host, default_port)
 }
 
 /// Host and port of the `sent-by` part of a Via value.
 pub(crate) fn via_sent_by(via: &str) -> Option<(String, u16)> {
     let sent_by = via.split_once(char::is_whitespace)?.1;
-    split_host_port(sent_by.split(';').next()?.trim())
+    split_host_port(sent_by.split(';').next()?.trim(), 5060)
 }
 
-fn split_host_port(host: &str) -> Option<(String, u16)> {
+fn split_host_port(host: &str, default_port: u16) -> Option<(String, u16)> {
     if host.is_empty() {
         return None;
     }
@@ -295,12 +309,12 @@ fn split_host_port(host: &str) -> Option<(String, u16)> {
         let (address, port) = rest.split_once(']')?;
         let port = port
             .strip_prefix(':')
-            .map_or(Some(5060), |p| p.parse().ok())?;
+            .map_or(Some(default_port), |p| p.parse().ok())?;
         return Some((address.to_string(), port));
     }
     match host.rsplit_once(':') {
         Some((host, port)) => Some((host.trim().to_string(), port.trim().parse().ok()?)),
-        None => Some((host.to_string(), 5060)),
+        None => Some((host.to_string(), default_port)),
     }
 }
 
@@ -449,14 +463,14 @@ l: 4\r\n\r\nv=0\rtrailing";
         assert_eq!(user("tel:+1555;phone-context=x"), "+1555");
         assert_eq!(user("sip:gw.example"), "");
         assert_eq!(
-            host_port("sip:a@h.example:5070;lr"),
+            host_port("sip:a@h.example:5070;lr", 5060),
             Some(("h.example".into(), 5070))
         );
         assert_eq!(
-            host_port("sip:[2001:db8::1]:5062"),
+            host_port("sip:[2001:db8::1]:5062", 5060),
             Some(("2001:db8::1".into(), 5062))
         );
-        assert_eq!(host_port("sips:h"), Some(("h".into(), 5060)));
+        assert_eq!(host_port("sips:h", 5061), Some(("h".into(), 5061)));
         assert_eq!(uri_param("sip:h;transport=udp;lr", "lr"), Some(""));
         assert_eq!(uri("sip:a@h;tag=1"), "sip:a@h");
         assert_eq!(tag("<sip:a;tag=no>;x=1;TAG=yes"), Some("yes"));

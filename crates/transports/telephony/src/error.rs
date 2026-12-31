@@ -34,6 +34,10 @@ pub enum Error {
     #[error("the caller cancelled the call")]
     CallCancelled,
 
+    /// The call was refused because it is not encrypted and has to be.
+    #[error("the call is not encrypted")]
+    EncryptionRequired,
+
     /// A transfer did not come about: the status its target or the caller's
     /// phone gave, 408 if nobody answered.
     #[error("the transfer failed with status {0}")]
