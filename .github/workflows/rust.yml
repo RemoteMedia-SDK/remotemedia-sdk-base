@@ -70,7 +70,7 @@ jobs:
         shell: bash
         run: |
           cargo test -p remotemedia-webrtc --features ws-signaling --test open_files_test
-          cargo test -p remotemedia-webrtc --features ws-signaling --lib server_peer::release_tests | tee released.log
+          cargo test -p remotemedia-webrtc --features ws-signaling --lib -- server_peer::release_tests refused_offer_tests | tee released.log
           grep -E '^test result: ok\. [1-9]' released.log
       - name: cargo test --doc
         run: cargo test -p remotemedia-sdk-base -p remotemedia-grpc -p remotemedia-webrtc --doc --no-fail-fast

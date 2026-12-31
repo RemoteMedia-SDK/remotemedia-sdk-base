@@ -26,3 +26,6 @@ pub use websocket::{
 
 #[cfg(feature = "grpc-signaling")]
 pub use grpc::WebRtcSignalingService;
+
+#[cfg(all(test, feature = "grpc-signaling"))]
+mod refused_offer_tests;
