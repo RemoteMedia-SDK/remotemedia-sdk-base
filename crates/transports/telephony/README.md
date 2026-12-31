@@ -76,7 +76,8 @@ encryption = "required"
 
 `cargo run --example echo_line` answers calls and says back what it hears.
 Debug builds of it on one 4-core Linux machine (busy with other builds), all
-over loopback, December 2026. Asterisk 20.6, baresip 1.0 and SIPp 3.7 called:
+over loopback, December 2026. Asterisk 20.6, baresip 1.0 and SIPp 3.7 called.
+No call through a real carrier has been tried yet.
 
 | What | Result |
 |---|---|
@@ -88,7 +89,8 @@ over loopback, December 2026. Asterisk 20.6, baresip 1.0 and SIPp 3.7 called:
 | Asterisk, 18 keypad presses (`0`-`9`, `*`, `A`-`D`, `5` twice, `#`), RFC 4733 | 18 events in order; the same with 5 % loss, 2 % duplicates and 50 ms of jitter |
 | Asterisk, 30 s of speech through that network | all 30.28 s there and in order, the 73 lost packets concealed |
 | Asterisk, two callers at once with different speech | each heard itself (correlation 1.0000) and nothing of the other (below 0.04) |
-| Asterisk, one call of 30 minutes | 89,935 packets in, 1 lost; 1800.02 s billed. The line's recording, 22.7 minutes until the disk was full, has the speech intact in both directions from minute 20, across packet 65,536 |
+| Asterisk, one call of 67 minutes, debug build | 200,994 packets in, none lost; 4020.02 s billed. Both directions compared to the end in 20 ms frames: 17 of 201,001 from the caller and 20 of 200,994 to the caller were not the frame expected, most of them in the first quarter second, the rest short gaps or skips |
+| Asterisk, one call of 66 minutes over TLS with SRTP, encryption required, debug build | 199,991 packets in, none lost or rejected; 4000.02 s billed. Compared the same way: 28 of 200,002 and 34 of 199,991 |
 | baresip: hold for 3 s, resume, a key, hang up | one event each |
 | baresip killed; Asterisk with every BYE lost (timeout set to 5 s) | ended with `MediaTimeout` 5.0 s after the last packet |
 | Asterisk, transfer to an extension, and to one that does not exist | `transferred`; `404` and the call went on |
@@ -99,9 +101,10 @@ over loopback, December 2026. Asterisk 20.6, baresip 1.0 and SIPp 3.7 called:
 
 Of 600 calls of 2 s with 20 % loss, 572 were known to be answered by their
 ACK and 28, whose ACKs were all lost, by their BYE; none went unbilled.
-An unoptimized build is too slow for that: with 40 calls at once on the busy
-machine it skipped 7 % of the packets it had to send, and 29 % with SRTP. Use a
-release build.
+
+Both long calls ran on a machine busy with other builds (load about 6 on
+4 cores). Use a release build for many calls: with 40 at once on that machine
+a debug build skipped 7 % of the packets it had to send, and 29 % with SRTP.
 
 The 47-minute test (`a_long_call_keeps_its_audio`) runs 140,000 packets
 through one call in some seconds.
