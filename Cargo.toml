@@ -416,6 +416,17 @@ exclude = [
     "crates/android",  # Excluded: depends on sibling repo remotemedia-scaling (private) not present in SDK CI
 ]
 
+# Build output, not sources, is what fills a disk here, and most of it was debug
+# information. Panics and backtraces keep their file and line, and a debugger can
+# step through the workspace's crates. To see local variables too, build once
+# with CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+# Everything that is not a workspace member. A panic there still names its line.
+[profile.dev.package."*"]
+debug = false
+
 [workspace.package]
 version = "0.4.0"
 edition = "2021"
