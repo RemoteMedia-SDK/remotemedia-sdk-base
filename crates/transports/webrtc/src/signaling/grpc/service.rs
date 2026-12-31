@@ -63,11 +63,17 @@ pub struct WebRtcSignalingService {
     start_time: SystemTime,
 }
 
+/// An offer to another peer that has not answered it yet. The server's own
+/// answer follows at once.
 struct PendingOffer {
     from_peer_id: String,
     to_peer_id: String,
-    sdp: String,
-    timestamp: SystemTime,
+}
+
+impl PendingOffer {
+    fn is_from_to(&self, from: &str, to: &str) -> bool {
+        self.from_peer_id == from && self.to_peer_id == to
+    }
 }
 
 impl WebRtcSignalingService {
@@ -276,6 +282,9 @@ impl WebRtcSignaling for WebRtcSignalingService {
 
                 // Remove from signaling peers
                 service_peers.write().await.remove(&peer_id);
+                pending_offers.write().await.retain(|_, offer| {
+                    offer.from_peer_id != peer_id && offer.to_peer_id != peer_id
+                });
 
                 // Broadcast peer left (using service_peers reference)
                 let notification = SignalingResponse {
@@ -386,7 +395,7 @@ impl WebRtcSignalingService {
                 .await
             }
             Some(signaling_request::Request::Answer(answer)) => {
-                Self::handle_answer(answer, peers, tx, peer_id, &request_id).await
+                Self::handle_answer(answer, peers, pending_offers, tx, peer_id, &request_id).await
             }
             Some(signaling_request::Request::IceCandidate(ice)) => {
                 Self::handle_ice_candidate(ice, peers, server_peers, tx, peer_id, &request_id).await
@@ -525,31 +534,19 @@ impl WebRtcSignalingService {
             Self::current_timestamp()
         );
 
-        // Store pending offer
-        let mut pending = pending_offers.write().await;
-        pending.insert(
-            offer_id.clone(),
-            PendingOffer {
-                from_peer_id: from_peer_id.clone(),
-                to_peer_id: offer.to_peer_id.clone(),
-                sdp: offer.sdp.clone(),
-                timestamp: SystemTime::now(),
-            },
-        );
-        drop(pending);
-
         // Check if target is remotemedia-server
         if offer.to_peer_id == "remotemedia-server" {
             info!("Creating ServerPeer for offer from {}", from_peer_id);
 
             // CRITICAL: Clean up any existing ServerPeer for this peer_id first
             // This prevents stale sessions from processing old data
-            if let Some(old_server_peer) = server_peers.write().await.remove(from_peer_id) {
+            let old_server_peer = server_peers.write().await.remove(from_peer_id);
+            if let Some(old_server_peer) = old_server_peer {
                 info!(
                     "Shutting down existing ServerPeer for peer {} before creating new one",
                     from_peer_id
                 );
-                if let Err(e) = old_server_peer.shutdown().await {
+                if let Err(e) = old_server_peer.shutdown_replaced().await {
                     warn!(
                         "Failed to shutdown old ServerPeer for {}: {} (continuing with new peer)",
                         from_peer_id, e
@@ -691,6 +688,21 @@ impl WebRtcSignalingService {
                 Status::not_found(format!("Peer not found: {}", offer.to_peer_id))
             })?;
 
+            // It is pending until the target answers or either peer leaves,
+            // or until a later offer to the same target replaces it. Stored
+            // while `peers` is locked: a peer is taken out of there before
+            // its offers are forgotten.
+            let mut pending = pending_offers.write().await;
+            pending.retain(|_, pending| !pending.is_from_to(from_peer_id, &offer.to_peer_id));
+            pending.insert(
+                offer_id.clone(),
+                PendingOffer {
+                    from_peer_id: from_peer_id.clone(),
+                    to_peer_id: offer.to_peer_id.clone(),
+                },
+            );
+            drop(pending);
+
             // Forward offer to target peer
             let notification = SignalingResponse {
                 request_id: String::new(),
@@ -740,6 +752,7 @@ impl WebRtcSignalingService {
     async fn handle_answer(
         answer: AnswerRequest,
         peers: &Arc<RwLock<HashMap<String, PeerConnection>>>,
+        pending_offers: &Arc<RwLock<HashMap<String, PendingOffer>>>,
         tx: &mpsc::Sender<Result<SignalingResponse, Status>>,
         from_peer_id: &Option<String>,
         request_id: &str,
@@ -753,6 +766,11 @@ impl WebRtcSignalingService {
         let target_peer = peers_read
             .get(&answer.to_peer_id)
             .ok_or_else(|| Status::not_found(format!("Peer not found: {}", answer.to_peer_id)))?;
+
+        pending_offers
+            .write()
+            .await
+            .retain(|_, offer| !offer.is_from_to(&answer.to_peer_id, from_peer_id));
 
         debug!(
             "Forwarding answer: {} -> {}",

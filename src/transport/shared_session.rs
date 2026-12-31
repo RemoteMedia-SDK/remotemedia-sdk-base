@@ -12,13 +12,17 @@ use crate::transport::session_router::{ClientOutputReceivers, DEFAULT_ROUTER_OUT
 use crate::transport::StreamSession;
 use crate::transport::TransportData;
 use crate::{Error, Result};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use std::sync::{Arc, OnceLock, Weak};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 
 #[cfg(test)]
 #[path = "shared_session_copy_tests.rs"]
 mod copy_tests;
+
+/// The live shared sessions of an executor, by key.
+pub(crate) type SharedSessions = RwLock<HashMap<String, Arc<SharedPipelineSession>>>;
 
 /// Broadcast output receivers for one subscriber attached to a shared session.
 pub struct SharedPipelineOutputReceivers {
@@ -102,6 +106,8 @@ pub struct SharedPipelineSession {
     video_tx: broadcast::Sender<TransportData>,
     data_tx: broadcast::Sender<TransportData>,
     closed: AtomicBool,
+    /// Where the session is found by its key, until it closes.
+    listed_in: OnceLock<Weak<SharedSessions>>,
     /// [`Self::request_drain`] was called: when every output has been
     /// broadcast, a [`DRAINED_MARKER_KEY`] marker follows on each kind.
     drain_requested: Arc<AtomicBool>,
@@ -181,6 +187,7 @@ impl SharedPipelineSession {
             video_tx,
             data_tx,
             closed: AtomicBool::new(false),
+            listed_in: OnceLock::new(),
             drain_requested: Arc::new(AtomicBool::new(false)),
             drain_watch: tokio::sync::watch::channel(false).0,
         });
@@ -253,9 +260,25 @@ impl SharedPipelineSession {
         self.drain_watch.subscribe()
     }
 
+    /// Be found in `sessions` until this session closes. The caller holds
+    /// the lock of `sessions` and lists it there.
+    pub(crate) fn set_listed_in(&self, sessions: &Arc<SharedSessions>) {
+        let _ = self.listed_in.set(Arc::downgrade(sessions));
+    }
+
+    /// End the session for every participant. Its key is free afterwards:
+    /// the next transport to use it gets a new session.
     pub async fn close(&self) -> Result<()> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
+        }
+        if let Some(sessions) = self.listed_in.get().and_then(Weak::upgrade) {
+            let mut sessions = sessions.write().await;
+            // A session that ended by itself may have a successor by now.
+            let listed = sessions.get(&self.key);
+            if listed.is_some_and(|listed| std::ptr::eq(Arc::as_ptr(listed), self)) {
+                sessions.remove(&self.key);
+            }
         }
         self.session_handle.lock().await.close().await
     }

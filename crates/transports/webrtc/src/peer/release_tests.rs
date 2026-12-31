@@ -309,11 +309,71 @@ async fn a_peer_that_never_connects_is_freed() {
 async fn a_peer_whose_offer_is_refused_is_freed() {
     let server = Server::start().await;
     let peer = server.peer("refused").await;
-    let offer = OFFER.replace("a=ice-ufrag:absent\r\n", "");
-    peer.handle_offer_with_shared_session(offer, server.room.clone())
+    peer.handle_offer_with_shared_session(refused_offer(), server.room.clone())
         .await
         .unwrap_err();
     let remains = Remains::of(&peer).await;
+    drop(peer);
+    server.outlives(remains).await;
+}
+
+// A client that is refused can offer again at once, as the same peer, while
+// its refused one still leaves. On one thread that one's own tasks have not
+// run yet when it does, if the next peer is there already.
+
+fn refused_offer() -> String {
+    OFFER.replace("a=ice-ufrag:absent\r\n", "")
+}
+
+/// Whatever a refused peer still had to do is done.
+async fn refused_peer_has_left() {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// Without a room a peer has a session to itself.
+#[tokio::test]
+async fn a_refused_peer_does_not_close_the_session_of_its_successor() {
+    let server = Server::start().await;
+    let refused = server.peer("guest").await;
+    let peer = server.peer("guest").await;
+    refused.handle_offer(refused_offer()).await.unwrap_err();
+    drop(refused);
+    peer.handle_offer(OFFER.into()).await.unwrap();
+    refused_peer_has_left().await;
+    let session = peer.session_id().await.unwrap();
+    let sessions = server.state.runner.control_bus();
+    assert!(sessions.get(&session).is_some(), "the session has ended");
+    peer.shutdown().await.unwrap();
+    drop(peer);
+    in_time("the session ends with its peer", async {
+        while sessions.get(&session).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    server.handle.shutdown().await;
+}
+
+/// Over gRPC, and in a room, both peers are in one session.
+#[tokio::test]
+async fn a_refused_peer_does_not_take_its_successor_out_of_the_room() {
+    let server = Server::start().await;
+    let refused = server.peer("guest").await;
+    refused
+        .handle_offer_with_shared_session(refused_offer(), server.room.clone())
+        .await
+        .unwrap_err();
+    drop(refused);
+    let peer = server.peer("guest").await;
+    peer.handle_offer_with_shared_session(OFFER.into(), server.room.clone())
+        .await
+        .unwrap();
+    refused_peer_has_left().await;
+    let members = server.room.output_targets.read().await;
+    assert!(members.contains_key("guest"));
+    drop(members);
+    let remains = Remains::of(&peer).await;
+    peer.shutdown().await.unwrap();
     drop(peer);
     server.outlives(remains).await;
 }

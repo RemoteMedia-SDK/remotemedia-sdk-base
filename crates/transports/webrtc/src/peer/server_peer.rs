@@ -837,6 +837,9 @@ impl SharedPipelineSession {
     }
 }
 
+/// How long a client that offers again waits for its earlier peer to leave.
+const LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Server-side WebRTC peer with pipeline integration
 ///
 /// Automatically created when a client announces via gRPC signaling.
@@ -872,6 +875,9 @@ pub struct ServerPeer {
     /// Shutdown signal
     shutdown_tx: mpsc::Sender<()>,
     shutdown_rx: Arc<RwLock<Option<mpsc::Receiver<()>>>>,
+
+    /// The task that takes the peer out of its session once it is shut down.
+    leaving: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     /// Pipeline session id for this peer. Populated by `handle_offer`.
     /// Transport-level control handlers read this to look up the
@@ -1015,6 +1021,7 @@ impl ServerPeer {
             event_tx: None,
             shutdown_tx,
             shutdown_rx: Arc::new(RwLock::new(Some(shutdown_rx))),
+            leaving: Default::default(),
             session_id: Arc::new(RwLock::new(None)),
             track_senders: Arc::new(RwLock::new(Vec::new())),
             control_policy: Default::default(),
@@ -1068,6 +1075,7 @@ impl ServerPeer {
             event_tx,
             shutdown_tx,
             shutdown_rx: Arc::new(RwLock::new(Some(shutdown_rx))),
+            leaving: Default::default(),
             session_id: Arc::new(RwLock::new(None)),
             track_senders: Arc::new(RwLock::new(Vec::new())),
             control_policy: Default::default(),
@@ -1189,23 +1197,53 @@ impl ServerPeer {
     pub async fn handle_offer(&self, offer_sdp: String) -> Result<String> {
         info!("ServerPeer {} handling offer", self.peer_id);
 
-        let key = format!("webrtc:{}", self.peer_id);
-        let core_shared = self
+        // Not one the executor finds by key: nobody joins it, and a client
+        // that comes back must not get the session its earlier peer still
+        // has to close.
+        let session = self
             .executor
-            .get_or_create_shared_session(key, Arc::clone(&self.manifest))
+            .create_session(Arc::clone(&self.manifest))
             .await
+            .and_then(|session| {
+                CoreSharedPipelineSession::new(format!("webrtc:{}", self.peer_id), session)
+            })
             .map_err(|e| {
                 Error::InternalError(format!("Failed to create pipeline session: {}", e))
             })?;
-        let control = self.executor.control_bus().get(core_shared.session_id());
-        let shared_session = SharedPipelineSession::new(core_shared, control, true).await?;
+        let control = self.executor.control_bus().get(session.session_id());
+        let session = SharedPipelineSession::new(session, control, true).await?;
 
-        self.handle_offer_with_shared_session(offer_sdp, shared_session)
-            .await
+        let answered = self
+            .handle_offer_with_shared_session(offer_sdp, Arc::clone(&session))
+            .await;
+        if answered.is_err() {
+            if let Err(e) = session.close().await {
+                warn!("Error closing the session of peer {}: {e}", self.peer_id);
+            }
+        }
+        answered
     }
 
     /// Handle incoming SDP offer using an existing shared pipeline session.
+    /// A peer whose offer fails is out of the session when this returns, so
+    /// that a client can offer again at once, as the same peer.
     pub async fn handle_offer_with_shared_session(
+        &self,
+        offer_sdp: String,
+        shared_session: Arc<SharedPipelineSession>,
+    ) -> Result<String> {
+        // A peer answers one offer. Another one fails, and it stays.
+        let first = self.shutdown_rx.read().await.is_some();
+        let answered = self.answer_in_session(offer_sdp, shared_session).await;
+        let entered = first && self.shutdown_rx.read().await.is_none();
+        if entered && answered.is_err() {
+            let _ = self.shutdown_tx.send(()).await;
+            self.has_left().await;
+        }
+        answered
+    }
+
+    async fn answer_in_session(
         &self,
         offer_sdp: String,
         shared_session: Arc<SharedPipelineSession>,
@@ -1941,7 +1979,7 @@ impl ServerPeer {
         // from the shared session. The shared session owner continues running
         // while other peers remain connected.
         let shared_session_for_shutdown = Arc::clone(&shared_session);
-        tokio::spawn(async move {
+        let leaving = tokio::spawn(async move {
             let _ = shutdown_rx.recv().await;
             info!("Shutting down media routing for peer {}", peer_id);
             // The peer leaves the session: its per-participant node
@@ -1952,6 +1990,7 @@ impl ServerPeer {
             shared_session_for_shutdown.detach_peer(&peer_id).await;
             info!("Media routing task ended for peer {}", peer_id);
         });
+        *self.leaving.lock().expect("leaving lock") = Some(leaving);
 
         Ok(())
     }
@@ -2074,6 +2113,25 @@ impl ServerPeer {
         info!("Server peer {} shut down", self.peer_id);
 
         Ok(())
+    }
+
+    /// Shut down a peer that the same client replaces, and wait until it is
+    /// out of its session: the next one may join it under the same id.
+    pub(crate) async fn shutdown_replaced(&self) -> Result<()> {
+        let shut_down = self.shutdown().await;
+        self.has_left().await;
+        shut_down
+    }
+
+    /// Wait until the peer, which was told to, has left its session. A
+    /// pipeline that is stuck takes no notice of it: then not for long.
+    async fn has_left(&self) {
+        let leaving = self.leaving.lock().expect("leaving lock").take();
+        if let Some(leaving) = leaving {
+            if tokio::time::timeout(LEAVE_TIMEOUT, leaving).await.is_err() {
+                warn!("Peer {} is still leaving its session", self.peer_id);
+            }
+        }
     }
 }
 
