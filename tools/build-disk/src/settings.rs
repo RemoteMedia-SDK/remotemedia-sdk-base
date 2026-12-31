@@ -1,6 +1,6 @@
 //! What the installer remembers, in `<cargo home>/build-disk/settings.toml`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -128,12 +128,20 @@ pub fn scheduled_run(
     ask: &dyn Fn(&Plan) -> Option<bool>,
 ) -> io::Result<Option<Outcome>> {
     let settings = Settings::load(state)?;
+    // Windows locks a file only through a handle that may read or write all of
+    // it; one opened to append is refused.
     let running = OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .open(state.join("running.lock"))?;
-    if running.try_lock().is_err() {
-        return Ok(None);
+    match running.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(e)) => {
+            log(state, &format!("failed: cannot lock running.lock: {e}"))?;
+            return Err(e);
+        }
     }
     let refused = state.join("refused");
     if settings.ask {
