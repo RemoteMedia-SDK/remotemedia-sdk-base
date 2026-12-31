@@ -1,0 +1,35 @@
+name: build-disk
+
+# The tool deletes build output, so it is tested on every system it runs on,
+# above all on Windows, where links and files in use behave differently.
+on:
+  push:
+    branches: [main]
+    paths: ['tools/build-disk/**', '.github/workflows/build-disk.yml']
+  pull_request:
+    paths: ['tools/build-disk/**', '.github/workflows/build-disk.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: tools/build-disk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo install --locked --path .
+      # Shows every change an installation would make, and makes none.
+      - run: build-disk install --dry-run
+      - name: Install, run the scheduled task, uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/installation.ps1

@@ -28,6 +28,7 @@ The SDK repository also has `crates/transports/ffi/` with the same package name,
 - Cargo patches resolve plugin SDK crates from `../remotemedia-plugin-sdk/`. Keep related trait/type dependencies on the same resolved crate instance when changing both repositories.
 - Feature gates distinguish `multiprocess`, `loadable`, `native-worker`, `mapped-python`, `python-source-plugin`, and `inprocess-python`. Read the manifest and relevant `cfg` gates; these execution paths are not interchangeable.
 - Native dependencies vary by feature and target. `.github/actions/setup/action.yml` records Linux CI prerequisites; `.cargo/config.toml` contains machine-specific library paths. Device, video and Python features may need additional installed libraries or environments.
+- Give each worktree its own `target/`. Do not point several at one `CARGO_TARGET_DIR` or `build.build-dir`: cargo names workspace crates by their path inside the workspace, so the second worktree can link the first one's code and still report success. `tools/build-disk/` keeps the folders from filling the disk.
 - Android is excluded from the main workspace. Build and validate it through its own manifest and Kotlin project when it is in scope; a desktop workspace check does not cover it.
 
 ## Validation

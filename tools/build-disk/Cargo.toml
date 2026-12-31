@@ -1,0 +1,28 @@
+[package]
+name = "build-disk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Keeps cargo build directories on one machine under a size and age limit"
+publish = false
+default-run = "build-disk"
+
+# Installed on its own (`cargo install --path tools/build-disk`), so it stays
+# out of the SDK workspace.
+[workspace]
+
+[dependencies]
+# Free space on the volume a build directory is on.
+fs4 = "1"
+# Edits ~/.cargo/config.toml without losing its comments and layout.
+toml_edit = "0.23"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
