@@ -13,6 +13,7 @@
 
 // Phase 4 (US2) server peer infrastructure
 #![allow(dead_code)]
+use super::data_outlet::{offers_data_channel, DataOutlet};
 use crate::media::{
     extract_stream_id,
     tracks::{AudioTrack, VideoTrack},
@@ -81,7 +82,7 @@ struct PerTrackDispatcher {
     audio_txs: TokioMutex<HashMap<String, mpsc::Sender<TransportData>>>,
     video_txs: TokioMutex<HashMap<String, mpsc::Sender<TransportData>>>,
     track_registry: Arc<TrackRegistry<AudioTrack, VideoTrack>>,
-    data_channel: Arc<RwLock<Option<Arc<RTCDataChannel>>>>,
+    data: Arc<DataOutlet>,
     peer_id: String,
     /// The peer was admitted for the AI SDK realtime hook over WebRTC
     /// (`rm.realtime` with `transport: "webrtc"`): its data channel carries
@@ -117,7 +118,7 @@ const PER_TRACK_VIDEO_SHARD_CAPACITY: usize = 4;
 impl PerTrackDispatcher {
     fn new(
         track_registry: Arc<TrackRegistry<AudioTrack, VideoTrack>>,
-        data_channel: Arc<RwLock<Option<Arc<RTCDataChannel>>>>,
+        data: Arc<DataOutlet>,
         peer_id: String,
         copies: remotemedia_types::CopyContext,
         realtime_hook: bool,
@@ -130,7 +131,7 @@ impl PerTrackDispatcher {
             audio_txs: TokioMutex::new(HashMap::new()),
             video_txs: TokioMutex::new(HashMap::new()),
             track_registry,
-            data_channel,
+            data,
             peer_id,
             video_dropped: std::sync::atomic::AtomicU64::new(0),
         })
@@ -142,9 +143,7 @@ impl PerTrackDispatcher {
     /// channel.
     async fn dispatch(self: &Arc<Self>, transport_data: TransportData) {
         if self.audio_as_data && matches!(transport_data.data, RuntimeData::Audio { .. }) {
-            if let Err(e) =
-                Self::send_data_channel(&self.data_channel, &transport_data, &self.copies).await
-            {
+            if let Err(e) = self.send_data(&transport_data).await {
                 error!(
                     "data channel audio send failed (peer {}): {}",
                     self.peer_id, e
@@ -254,9 +253,7 @@ impl PerTrackDispatcher {
                         );
                     }
                 }
-                if let Err(e) =
-                    Self::send_data_channel(&self.data_channel, &transport_data, &self.copies).await
-                {
+                if let Err(e) = self.send_data(&transport_data).await {
                     error!("data channel send failed (peer {}): {}", self.peer_id, e);
                 }
             }
@@ -267,9 +264,7 @@ impl PerTrackDispatcher {
                 trace!("UI frame not sent to realtime-hook peer {}", self.peer_id);
             }
             RuntimeData::Json(_) | RuntimeData::Text(_) => {
-                if let Err(e) =
-                    Self::send_data_channel(&self.data_channel, &transport_data, &self.copies).await
-                {
+                if let Err(e) = self.send_data(&transport_data).await {
                     error!("data channel send failed (peer {}): {}", self.peer_id, e);
                 }
             }
@@ -437,19 +432,14 @@ impl PerTrackDispatcher {
 
     /// Send a Json/Text output as a `DataBuffer` whose `metadata` carries the
     /// output's attribution (`participant.*`).
-    async fn send_data_channel(
-        data_channel: &Arc<RwLock<Option<Arc<RTCDataChannel>>>>,
-        transport_data: &TransportData,
-        copies: &remotemedia_types::CopyContext,
-    ) -> Result<()> {
-        let dc_guard = data_channel.read().await;
-        let Some(dc) = dc_guard.as_ref() else {
-            trace!("no data channel available; dropping json/text output");
-            return Ok(());
-        };
-        let encoded = crate::adapters::encode_transport_data_with_context(transport_data, copies)
-            .map_err(|e| Error::Other(e.into()))?;
-        send_framed(dc, bytes::Bytes::from(encoded)).await
+    async fn send_data(&self, transport_data: &TransportData) -> Result<()> {
+        self.data
+            .send(|| {
+                crate::adapters::encode_transport_data_with_context(transport_data, &self.copies)
+                    .map(bytes::Bytes::from)
+                    .map_err(|e| Error::Other(e.into()))
+            })
+            .await
     }
 }
 
@@ -687,6 +677,23 @@ impl SharedPipelineSession {
         data_channel: Arc<RwLock<Option<Arc<RTCDataChannel>>>>,
         #[cfg(feature = "ws-signaling")] event_tx: Option<mpsc::Sender<WebRtcEventBridge>>,
     ) {
+        self.attach_peer_with_outlet(
+            peer_id,
+            track_registry,
+            Arc::new(DataOutlet::new(data_channel)),
+            #[cfg(feature = "ws-signaling")]
+            event_tx,
+        )
+        .await;
+    }
+
+    async fn attach_peer_with_outlet(
+        &self,
+        peer_id: String,
+        track_registry: Arc<TrackRegistry<AudioTrack, VideoTrack>>,
+        data: Arc<DataOutlet>,
+        #[cfg(feature = "ws-signaling")] event_tx: Option<mpsc::Sender<WebRtcEventBridge>>,
+    ) {
         let copies = self.core.transport_copy_context().await;
         let realtime_hook = self
             .realtime_hook_peers
@@ -700,7 +707,7 @@ impl SharedPipelineSession {
             .contains(&peer_id);
         let dispatcher = PerTrackDispatcher::new(
             track_registry,
-            data_channel,
+            data,
             peer_id.clone(),
             copies,
             realtime_hook,
@@ -1445,7 +1452,12 @@ impl ServerPeer {
         }
 
         // Set up bidirectional media routing and data channel (this will set up the data channel handler)
-        self.setup_media_routing_and_data_channel(shared_session)
+        let data = Arc::new(if offers_data_channel(&offer_sdp) {
+            DataOutlet::awaiting_channel()
+        } else {
+            DataOutlet::new(Default::default())
+        });
+        self.setup_media_routing_and_data_channel(shared_session, data)
             .await?;
 
         // Now set remote description (offer) - data channel handler is already registered
@@ -1529,6 +1541,7 @@ impl ServerPeer {
     async fn setup_media_routing_and_data_channel(
         &self,
         shared_session: Arc<SharedPipelineSession>,
+        data: Arc<DataOutlet>,
     ) -> Result<()> {
         info!(
             "Setting up media routing and data channel for peer {}",
@@ -1550,10 +1563,8 @@ impl ServerPeer {
         #[cfg(feature = "ws-signaling")]
         let event_tx_for_output = self.event_tx.clone();
 
-        // Create shared data channel reference for output routing
-        let data_channel_ref: Arc<RwLock<Option<Arc<RTCDataChannel>>>> =
-            Arc::new(RwLock::new(None));
-        let data_channel_ref_for_dc = Arc::clone(&data_channel_ref);
+        // Where this peer's data-channel outputs go
+        let data_for_dc = Arc::clone(&data);
 
         // Set up data channel handler
         let peer_id_for_dc = self.peer_id.clone();
@@ -1573,7 +1584,7 @@ impl ServerPeer {
                 let peer_id = peer_id_for_dc.clone();
                 let dc_input_tx = dc_input_tx_for_dc.clone();
                 let copies = copies_for_dc.clone();
-                let data_channel_ref = Arc::clone(&data_channel_ref_for_dc);
+                let data = Arc::clone(&data_for_dc);
                 #[cfg(feature = "ws-signaling")]
                 let event_tx = event_tx_for_dc_clone.clone();
                 #[cfg(feature = "grpc-signaling")]
@@ -1585,7 +1596,6 @@ impl ServerPeer {
                     .clone();
                 #[cfg(feature = "grpc-signaling")]
                 let control_session = control_session_for_dc.clone();
-                let data_channel = Arc::new(data_channel);
 
                 Box::pin(async move {
                     info!("Data channel opened: label={}, id={:?} for peer {}",
@@ -1641,12 +1651,19 @@ impl ServerPeer {
                         return;
                     }
 
-                    // Store data channel reference for output routing
-                    {
-                        let mut dc_ref = data_channel_ref.write().await;
-                        *dc_ref = Some(Arc::clone(&data_channel));
-                        info!("Stored data channel reference for output routing (peer {})", peer_id);
-                    }
+                    // Route output to the channel once it can carry it: it
+                    // opens after this handler returns. Weak, because the
+                    // channel owns the handler.
+                    let opened = Arc::downgrade(&data_channel);
+                    let peer_id_for_open = peer_id.clone();
+                    data_channel.on_open(Box::new(move || {
+                        Box::pin(async move {
+                            if let Some(channel) = opened.upgrade() {
+                                data.opened(channel).await;
+                                info!("Routing output to the data channel (peer {})", peer_id_for_open);
+                            }
+                        })
+                    }));
 
                     // Clone data_channel for the message handler
                     let dc_for_handler = Arc::clone(&data_channel);
@@ -1891,7 +1908,6 @@ impl ServerPeer {
         let peer_id = self.peer_id.clone();
         let _peer_connection = Arc::clone(&self.peer_connection);
         let track_registry = Arc::clone(&self.track_registry);
-        let data_channel_for_output = Arc::clone(&data_channel_ref);
         #[cfg(feature = "ws-signaling")]
         let event_tx_for_output = event_tx_for_output;
         let mut shutdown_rx =
@@ -1966,10 +1982,10 @@ impl ServerPeer {
                 .load(std::sync::atomic::Ordering::Acquire),
         );
         shared_session
-            .attach_peer(
+            .attach_peer_with_outlet(
                 peer_id.clone(),
                 track_registry,
-                data_channel_for_output,
+                data,
                 #[cfg(feature = "ws-signaling")]
                 event_tx_for_output,
             )

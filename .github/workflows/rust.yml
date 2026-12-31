@@ -62,15 +62,15 @@ jobs:
       # build. In particular webrtc turns on core's `bundled-uv`.
       - name: cargo test
         run: cargo test -p remotemedia-sdk-base -p remotemedia-grpc -p remotemedia-webrtc --lib --bins --tests --no-fail-fast
-      # These join with `PeerClient`, which needs a feature that is off by
-      # default: the step above does not compile them. The first counts its
+      # These need a feature that is off by default (the WebSocket server, and
+      # `PeerClient`): the step above does not compile them. The first counts its
       # process's open files, so it is a test binary of its own. A filter that
       # matches nothing passes, hence the last line.
-      - name: cargo test (peers that left)
+      - name: cargo test (WebSocket rooms, peers that left)
         shell: bash
         run: |
           cargo test -p remotemedia-webrtc --features ws-signaling --test open_files_test
-          cargo test -p remotemedia-webrtc --features ws-signaling --lib -- server_peer::release_tests refused_offer_tests | tee released.log
+          cargo test -p remotemedia-webrtc --features ws-signaling --lib -- server_peer::release_tests refused_offer_tests room_tests | tee released.log
           grep -E '^test result: ok\. [1-9]' released.log
       - name: cargo test --doc
         run: cargo test -p remotemedia-sdk-base -p remotemedia-grpc -p remotemedia-webrtc --doc --no-fail-fast
