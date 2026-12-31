@@ -42,6 +42,12 @@ use crate::SharedRoomSession;
 /// the configuration says otherwise.
 pub const DEFAULT_EMPTY_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a session that has drained is kept for its members to receive its
+/// last outputs and the `remotemedia.drained` event, and leave. The session
+/// ends when the last of them leaves; this bounds how long one that never
+/// does can keep it.
+pub const DRAINED_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Configuration of an [`AgentHost`].
 #[derive(Debug, Clone)]
 pub struct AgentHostConfig {
@@ -170,6 +176,8 @@ struct Session {
     empty_since: Instant,
     /// End when the last member leaves (an admission asked for it).
     end_on_leave: bool,
+    /// Since when the reaper has kept the session, drained, for its members.
+    drained_since: Option<Instant>,
 }
 
 impl Session {
@@ -365,6 +373,7 @@ impl Inner {
             members: HashMap::new(),
             empty_since: Instant::now(),
             end_on_leave: false,
+            drained_since: None,
         };
         let started = session.event(AgentSessionEventKind::SessionStarted, None, None);
         self.sessions
@@ -432,28 +441,31 @@ impl Inner {
 
     /// A member's `peer.announce` was accepted.
     fn member_connected(&self, peer_id: &str) {
-        let Some(record) = self
-            .tickets
-            .admitted
-            .lock()
-            .expect("admitted members")
-            .remove(peer_id)
-        else {
-            return;
-        };
-        let event = {
+        let (record, event) = {
+            // Held across both, so the reaper finds the member in one of them
+            // ([`Self::has_members`]).
             let mut sessions = self.sessions.lock().expect("sessions");
+            let Some(record) = self
+                .tickets
+                .admitted
+                .lock()
+                .expect("admitted members")
+                .remove(peer_id)
+            else {
+                return;
+            };
             let Some(session) = sessions.get_mut(&record.room) else {
                 return;
             };
             session
                 .members
                 .insert(peer_id.to_string(), record.member.clone());
-            session.event(
+            let event = session.event(
                 AgentSessionEventKind::MemberJoined,
                 Some(record.member.clone()),
                 None,
-            )
+            );
+            (record, event)
         };
         self.connected
             .lock()
@@ -527,9 +539,53 @@ impl Inner {
         }
     }
 
+    /// End the session served as `room_key`, whose pipeline stopped, unless
+    /// it stopped because it drained and its members have yet to leave.
+    ///
+    /// The pipeline stops once it has handed over its last output, before the
+    /// members have received it: ending the session then would cut off the
+    /// end of their output.
+    async fn end_stopped(&self, room_key: &str, room: &Arc<SharedRoomSession>, now: Instant) {
+        let _guard = self.lifecycle.lock().await;
+        {
+            let mut sessions = self.sessions.lock().expect("sessions");
+            let Some(session) = sessions.get_mut(room_key) else {
+                return;
+            };
+            // Ended meanwhile, and a new session took the key.
+            if !Arc::ptr_eq(&session.room, room) {
+                return;
+            }
+            if room.drain_requested() && self.has_members(room_key, session) {
+                let since = *session.drained_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < DRAINED_SESSION_TIMEOUT {
+                    return;
+                }
+                tracing::warn!(
+                    session_id = %session.info.session_id,
+                    "ending a drained session whose members did not leave"
+                );
+            }
+        }
+        self.end_session(room_key, "closed").await;
+    }
+
+    /// Whether anybody is in the session, counting a member whose ticket was
+    /// accepted but whose arrival has not been reported yet.
+    fn has_members(&self, room_key: &str, session: &Session) -> bool {
+        !session.members.is_empty()
+            || self
+                .tickets
+                .admitted
+                .lock()
+                .expect("admitted members")
+                .values()
+                .any(|record| record.room == room_key)
+    }
+
     /// End sessions whose pipeline stopped, and sessions nobody is in or
-    /// can still join.
-    async fn reap(&self) {
+    /// can still join, as of `now`.
+    async fn reap(&self, now: Instant) {
         let candidates: Vec<(String, Arc<SharedRoomSession>, bool, Instant)> = self
             .sessions
             .lock()
@@ -547,8 +603,7 @@ impl Inner {
         let timeout = self.config.empty_session_timeout;
         for (room_key, room, empty, empty_since) in candidates {
             if !room.is_active().await {
-                let _guard = self.lifecycle.lock().await;
-                self.end_session(&room_key, "closed").await;
+                self.end_stopped(&room_key, &room, now).await;
                 continue;
             }
             if !empty || empty_since.elapsed() < timeout {
@@ -657,7 +712,7 @@ impl AgentHost {
                 if inner.stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                inner.reap().await;
+                inner.reap(Instant::now()).await;
             }
         });
         inner
@@ -850,6 +905,22 @@ impl AgentHost {
                 reason.filter(|r| !r.is_empty()).unwrap_or("ended"),
             )
             .await
+    }
+
+    /// Run the reaper as if it were `now`, so a test decides when it runs.
+    #[cfg(test)]
+    pub(crate) async fn reap(&self, now: Instant) {
+        self.inner.reap(now).await;
+    }
+
+    /// The room of a live session.
+    #[cfg(test)]
+    pub(crate) fn room(&self, session_id: &str) -> Option<Arc<SharedRoomSession>> {
+        let room_key = self.inner.room_of_session(session_id)?;
+        let sessions = self.inner.sessions.lock().expect("sessions");
+        sessions
+            .get(&room_key)
+            .map(|session| Arc::clone(&session.room))
     }
 
     /// End every session (reason `shutdown`) and stop the host's tasks. The

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use remotemedia_core::manifest::{Manifest, ManifestMetadata, NodeManifest};
 use remotemedia_core::transport::{ExecutorConfig, PipelineExecutor};
@@ -14,7 +14,10 @@ use remotemedia_types::{CopyPolicy, RuntimeData};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
-use crate::agent_host::{AgentHost, AgentHostConfig, AgentMember, AgentTicketRequest};
+use crate::agent_host::{
+    AgentHost, AgentHostConfig, AgentMember, AgentSessionEvent, AgentSessionEventKind,
+    AgentTicketRequest, DRAINED_SESSION_TIMEOUT,
+};
 use crate::config::WebRtcTransportConfig;
 use crate::member::{MemberEvent, MemberPeer, MemberPeerConfig};
 use crate::signaling::websocket::{handle_connection, SharedState};
@@ -119,6 +122,40 @@ impl Runtime {
     }
 }
 
+/// A member that sent "last" and ended its input, once the session's pipeline
+/// has stopped: drained, with the member yet to read any of it.
+async fn drained_with_its_member(runtime: &Runtime, key: &str) -> (MemberPeer, String) {
+    let (config, session_id) = runtime.admit(key, true).await;
+    let peer = MemberPeer::connect(config).await.expect("member joins");
+    let room = runtime.host.room(&session_id).expect("a live session");
+    peer.send(&RuntimeData::Text("last".into())).await.unwrap();
+    peer.end_input().await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        while room.is_active().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pipeline stops once it has drained");
+    (peer, session_id)
+}
+
+/// Why the session ended.
+async fn end_reason(
+    events: &mut tokio::sync::broadcast::Receiver<AgentSessionEvent>,
+) -> Option<String> {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let event = events.recv().await.expect("the host's events");
+            if event.kind == AgentSessionEventKind::SessionEnded {
+                return event.reason;
+            }
+        }
+    })
+    .await
+    .expect("the session ends")
+}
+
 async fn next_output(peer: &MemberPeer) -> RuntimeData {
     loop {
         match timeout(Duration::from_secs(15), peer.recv()).await {
@@ -195,6 +232,67 @@ async fn a_member_round_trips_audio_losslessly_and_drains() {
     })
     .await
     .expect("the session ends when its member leaves");
+}
+
+/// The pipeline of a drained session stops before its members have received
+/// its last outputs. The reaper, however soon it runs, leaves them that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reaper_leaves_a_drained_session_to_its_member() {
+    let runtime = runtime().await;
+    let mut events = runtime.host.subscribe();
+    let (peer, session_id) = drained_with_its_member(&runtime, "call-drained").await;
+
+    runtime.host.reap(Instant::now()).await;
+    assert!(runtime.live(&session_id), "ended under its member");
+    assert!(matches!(next_output(&peer).await, RuntimeData::Text(t) if t == "last"));
+    match timeout(Duration::from_secs(15), peer.recv()).await {
+        Ok(Some(MemberEvent::Drained)) => {}
+        other => panic!("expected the drain, got {other:?}"),
+    }
+
+    // Read or not, the session is the member's until it leaves.
+    runtime.host.reap(Instant::now()).await;
+    assert!(runtime.live(&session_id), "ended before its member left");
+    peer.close().await;
+    end_reason(&mut events).await;
+    assert!(!runtime.live(&session_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drained_session_ends_at_the_limit_when_its_member_stays() {
+    let runtime = runtime().await;
+    let mut events = runtime.host.subscribe();
+    let (peer, session_id) = drained_with_its_member(&runtime, "call-stays").await;
+
+    runtime.host.reap(Instant::now()).await;
+    assert!(runtime.live(&session_id));
+    // Counted from when a reaper, this one or the host's own, first saw the
+    // drain: no later than now.
+    let limit = Instant::now() + DRAINED_SESSION_TIMEOUT;
+    runtime.host.reap(limit).await;
+    assert!(!runtime.live(&session_id), "kept past the limit");
+    assert_eq!(end_reason(&mut events).await.as_deref(), Some("closed"));
+    // The member was disconnected.
+    timeout(Duration::from_secs(15), async {
+        while !matches!(peer.recv().await, Some(MemberEvent::Closed(_)) | None) {}
+    })
+    .await
+    .expect("the member's connection ends");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_stopped_without_draining_ends_at_once() {
+    let runtime = runtime().await;
+    let mut events = runtime.host.subscribe();
+    let (config, session_id) = runtime.admit("call-stopped", true).await;
+    let _peer = MemberPeer::connect(config).await.expect("member joins");
+    // The pipeline is gone while the member is there, as when it fails.
+    let room = runtime.host.room(&session_id).expect("a live session");
+    room.close().await.unwrap();
+
+    runtime.host.reap(Instant::now()).await;
+    assert!(!runtime.live(&session_id), "kept without a pipeline");
+    assert_eq!(end_reason(&mut events).await.as_deref(), Some("closed"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
