@@ -2,6 +2,7 @@
 //! (openspec: add-ai-sdk-voice-library, tasks 2.2 and 2.3a).
 use super::*;
 use crate::media::audio::AudioEncoderConfig;
+use crate::media::tracks::turn_release_tests::hold;
 use remotemedia_core::transport::turn_audio::{keys, FlushTarget, MediaEvent};
 use remotemedia_types::CopyPolicy;
 use std::time::Duration;
@@ -101,6 +102,14 @@ impl Room {
         dispatcher.dispatch(output).await;
     }
 
+    /// Keep every member's sender from taking audio, so that queues can be
+    /// counted.
+    async fn hold(&self) {
+        for track in self.tracks.values() {
+            hold(track).await;
+        }
+    }
+
     async fn queued(&self, member: &str, turn: &str) -> usize {
         self.tracks[member].queued_frames_for_turn(Some(turn)).await
     }
@@ -127,13 +136,14 @@ impl Room {
 #[tokio::test]
 async fn flushing_member_a_for_turn_t_leaves_b_and_a_later_turn_intact() {
     let room = room().await;
+    room.hold().await;
     for member in ["alice", "bob"] {
         room.dispatch(member, turn_audio("t", 0, 400, None)).await;
     }
     room.dispatch("alice", turn_audio("u", 0, 400, None)).await;
     room.wait_queued("alice", "u", 20).await;
-    room.wait_queued("bob", "t", 8).await;
-    let bob_before = room.queued("bob", "t").await;
+    room.wait_queued("bob", "t", 20).await;
+    assert_eq!(room.queued("alice", "t").await, 20);
 
     assert!(room.control.request_flush_audio_for(FlushTarget {
         members: vec!["alice".into()],
@@ -147,13 +157,8 @@ async fn flushing_member_a_for_turn_t_leaves_b_and_a_later_turn_intact() {
     })
     .await
     .expect("alice's frames of t were not flushed");
-    // Intact; it is next in line, so its first frames may have been sent.
-    let later = room.queued("alice", "u").await;
-    assert!((17..=20).contains(&later), "alice's later turn: {later}");
-    assert!(
-        room.queued("bob", "t").await + 3 >= bob_before,
-        "bob's queue"
-    );
+    assert_eq!(room.queued("alice", "u").await, 20, "alice's later turn");
+    assert_eq!(room.queued("bob", "t").await, 20, "bob's queue");
 
     // The rest of t is dropped for alice and still plays for bob.
     for member in ["alice", "bob"] {
@@ -162,13 +167,14 @@ async fn flushing_member_a_for_turn_t_leaves_b_and_a_later_turn_intact() {
     room.dispatch("alice", turn_audio("v", 0, 100, None)).await;
     room.wait_queued("alice", "v", 5).await;
     assert_eq!(room.queued("alice", "t").await, 0);
-    assert!(room.queued("bob", "t").await >= 10);
+    room.wait_queued("bob", "t", 30).await;
     room.close().await;
 }
 
 #[tokio::test]
 async fn an_empty_member_list_flushes_the_turn_for_every_member() {
     let room = room().await;
+    room.hold().await;
     for member in ["alice", "bob"] {
         room.dispatch(member, turn_audio("t", 0, 400, None)).await;
         room.dispatch(member, turn_audio("u", 0, 200, None)).await;
@@ -188,7 +194,7 @@ async fn an_empty_member_list_flushes_the_turn_for_every_member() {
     .expect("t was not flushed for everyone");
     for member in ["alice", "bob"] {
         let later = room.queued(member, "u").await;
-        assert!((7..=10).contains(&later), "{member}'s later turn: {later}");
+        assert_eq!(later, 10, "{member}'s later turn");
     }
     room.close().await;
 }
@@ -196,6 +202,7 @@ async fn an_empty_member_list_flushes_the_turn_for_every_member() {
 #[tokio::test]
 async fn session_wide_flush_behaves_as_before() {
     let room = room().await;
+    room.hold().await;
     for member in ["alice", "bob"] {
         room.dispatch(member, turn_audio("t", 0, 400, None)).await;
         room.dispatch(member, turn_audio("u", 0, 200, None)).await;
