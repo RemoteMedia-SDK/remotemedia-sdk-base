@@ -544,12 +544,13 @@ impl WebRtcSignalingService {
 
             // CRITICAL: Clean up any existing ServerPeer for this peer_id first
             // This prevents stale sessions from processing old data
-            if let Some(old_server_peer) = server_peers.write().await.remove(from_peer_id) {
+            let old_server_peer = server_peers.write().await.remove(from_peer_id);
+            if let Some(old_server_peer) = old_server_peer {
                 info!(
                     "Shutting down existing ServerPeer for peer {} before creating new one",
                     from_peer_id
                 );
-                if let Err(e) = old_server_peer.shutdown().await {
+                if let Err(e) = old_server_peer.shutdown_replaced().await {
                     warn!(
                         "Failed to shutdown old ServerPeer for {}: {} (continuing with new peer)",
                         from_peer_id, e

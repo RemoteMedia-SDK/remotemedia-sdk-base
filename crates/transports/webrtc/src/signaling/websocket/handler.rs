@@ -321,6 +321,16 @@ impl SharedState {
             key,
             room.session_id()
         );
+        // Rooms that have ended go when another starts.
+        let mut ended = Vec::new();
+        for (key, room) in rooms.iter() {
+            if !self.is_hosted(key) && !room.is_active().await {
+                ended.push(key.clone());
+            }
+        }
+        for key in ended {
+            rooms.remove(&key);
+        }
         rooms.insert(key.to_string(), Arc::clone(&room));
         Ok(room)
     }
@@ -805,8 +815,9 @@ async fn handle_announce(
                 params.peer_id
             );
             earlier.closed.notify_one();
-            if let Some(server_peer) = state.server_peers.write().await.remove(&params.peer_id) {
-                if let Err(e) = server_peer.shutdown().await {
+            let server_peer = state.server_peers.write().await.remove(&params.peer_id);
+            if let Some(server_peer) = server_peer {
+                if let Err(e) = server_peer.shutdown_replaced().await {
                     warn!("Failed to shutdown replaced ServerPeer: {}", e);
                 }
             }
@@ -976,12 +987,13 @@ async fn handle_offer(
         }
 
         // Clean up any existing ServerPeer
-        if let Some(old_server_peer) = state.server_peers.write().await.remove(&from_peer_id) {
+        let old_server_peer = state.server_peers.write().await.remove(&from_peer_id);
+        if let Some(old_server_peer) = old_server_peer {
             info!(
                 "Shutting down existing ServerPeer for peer {}",
                 from_peer_id
             );
-            if let Err(e) = old_server_peer.shutdown().await {
+            if let Err(e) = old_server_peer.shutdown_replaced().await {
                 warn!("Failed to shutdown old ServerPeer: {}", e);
             }
         }

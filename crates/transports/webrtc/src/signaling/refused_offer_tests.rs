@@ -1,5 +1,5 @@
 //! A client that offers what the server refuses costs the server nothing that
-//! lasts, however often it does. Of a connection that is dropped but not
+//! lasts, however often it does, and neither does one that visits it. Of a connection that is dropped but not
 //! closed no file and no thread is left, but the tasks that webrtc-rs runs for
 //! it are, with the memory they hold. So the tests count the tasks of their
 //! runtime, on which the server runs too.
@@ -12,14 +12,30 @@ use remotemedia_core::transport::{ExecutorConfig, PipelineExecutor};
 use remotemedia_types::CopyPolicy;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
 
 use crate::config::WebRtcTransportConfig;
+use crate::generated::webrtc::{
+    signaling_request::Request, web_rtc_signaling_client::WebRtcSignalingClient,
+    web_rtc_signaling_server::WebRtcSignalingServer, AnnounceRequest, GetPeersRequest,
+    OfferRequest, SignalingRequest,
+};
+use crate::signaling::grpc::WebRtcSignalingService;
 
 /// Passes for an SDP until the connection reads it: no ICE credentials and no
 /// fingerprint.
 const REFUSED: &str = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
                        m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
 const REFUSALS: usize = 20;
+
+/// What a browser offers for a data channel. No client is behind it.
+#[cfg(feature = "ws-signaling")]
+const OFFER: &str = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+                     m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n\
+                     a=ice-ufrag:absent\r\na=ice-pwd:absentabsentabsentabsent\r\n\
+                     a=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:\
+                     00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\n\
+                     a=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n";
 
 fn echo() -> (Arc<PipelineExecutor>, Arc<Manifest>) {
     let manifest = serde_json::from_value(json!({
@@ -58,15 +74,13 @@ async fn tasks_at_rest() -> usize {
     tasks()
 }
 
-/// Not one task is left per refusal. A few may be in all: a peer that offers
-/// again at once can get the session its refused peer is just closing, whose
-/// last tasks end when another session replaces it.
+/// Not one task is left.
 async fn returns_to(before: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while tasks() >= before + REFUSALS {
+    while tasks() > before {
         assert!(
             Instant::now() < deadline,
-            "{before} tasks ran before {REFUSALS} refused offers, {} run 10 s after",
+            "{before} tasks ran before, {} run 10 s after",
             tasks()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -75,55 +89,238 @@ async fn returns_to(before: usize) {
 
 /// One client on one socket, which a refusal does not end.
 #[cfg(feature = "ws-signaling")]
-async fn refused_on_one_websocket(room: Option<&str>) {
-    use crate::signaling::websocket::{handle_connection, SharedState};
-    use futures::{SinkExt, StreamExt};
-    use serde_json::Value;
-    use tokio_tungstenite::tungstenite::Message;
+struct Guest {
+    socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    served: tokio::task::JoinHandle<()>,
+    asked: usize,
+}
 
-    let (executor, manifest) = echo();
-    let state = Arc::new(SharedState::new(config(room), executor, manifest));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
-    let served = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        handle_connection(stream, state).await.unwrap();
-    });
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    let mut next_id = 0;
-    let mut request = async |method: &str, params: Value| -> Value {
-        next_id += 1;
-        let request = json!({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params});
-        socket
-            .send(Message::Text(request.to_string()))
-            .await
-            .unwrap();
+#[cfg(feature = "ws-signaling")]
+impl Guest {
+    /// Connect to a server with `state` and announce the peer `guest`.
+    async fn announced(state: Arc<crate::signaling::websocket::SharedState>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            crate::signaling::websocket::handle_connection(stream, state)
+                .await
+                .unwrap();
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let mut guest = Self {
+            socket,
+            served,
+            asked: 0,
+        };
+        let announce = json!({"peer_id": "guest", "capabilities": ["audio"]});
+        let id = guest.ask("peer.announce", announce).await;
+        let announced = guest.reply(id).await;
+        assert!(announced["error"].is_null(), "{announced}");
+        guest
+    }
+
+    async fn ask(&mut self, method: &str, params: serde_json::Value) -> usize {
+        use futures::SinkExt;
+        self.asked += 1;
+        let request =
+            json!({"jsonrpc": "2.0", "id": self.asked, "method": method, "params": params});
+        let message = tokio_tungstenite::tungstenite::Message::Text(request.to_string());
+        self.socket.send(message).await.unwrap();
+        self.asked
+    }
+
+    async fn ask_with(&mut self, sdp: &str) -> usize {
+        let offer = json!({"from": "guest", "to": "remotemedia-server", "sdp": sdp});
+        self.ask("peer.offer", offer).await
+    }
+
+    async fn reply(&mut self, id: usize) -> serde_json::Value {
+        use futures::StreamExt;
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(10), socket.next());
-            if let Message::Text(text) = message.await.unwrap().unwrap().unwrap() {
-                let reply: Value = serde_json::from_str(&text).unwrap();
-                if reply["id"] == json!(next_id) {
+            let message = tokio::time::timeout(Duration::from_secs(10), self.socket.next());
+            let message = message.await.unwrap().unwrap().unwrap();
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if reply["id"] == json!(id) {
                     return reply;
                 }
             }
         }
-    };
-    let offer = json!({"from": "guest", "to": "remotemedia-server", "sdp": REFUSED});
-    let announce = json!({"peer_id": "guest", "capabilities": ["audio"]});
-    let announced = request("peer.announce", announce).await;
-    assert!(announced["error"].is_null(), "{announced}");
+    }
 
-    let refused = request("peer.offer", offer.clone()).await;
-    let reason = refused["error"]["message"].as_str().unwrap();
-    assert!(reason.contains("remote description"), "{refused}");
+    async fn is_refused(&mut self) {
+        let id = self.ask_with(REFUSED).await;
+        let refused = self.reply(id).await;
+        let reason = refused["error"]["message"].as_str().unwrap();
+        assert!(reason.contains("remote description"), "{refused}");
+    }
+
+    async fn leave(self) {
+        drop(self.socket);
+        self.served.await.unwrap();
+    }
+}
+
+#[cfg(feature = "ws-signaling")]
+async fn refused_on_one_websocket(room: Option<&str>) {
+    let (executor, manifest) = echo();
+    let state = crate::signaling::websocket::SharedState::new(config(room), executor, manifest);
+    let mut guest = Guest::announced(Arc::new(state)).await;
+    guest.is_refused().await;
     let before = tasks_at_rest().await;
     for _ in 0..REFUSALS {
-        let refused = request("peer.offer", offer.clone()).await;
-        assert!(refused["error"].is_object(), "{refused}");
+        guest.is_refused().await;
     }
     returns_to(before).await;
-    drop(socket);
-    served.await.unwrap();
+    guest.leave().await;
+}
+
+/// A client that offers again does not wait for its earlier peer to leave. So
+/// the second offer is sent before the first is answered: the server reads it
+/// as soon as it is done with the first. Whether the earlier peer is gone by
+/// then is up to the scheduler, so one round proves little.
+#[cfg(feature = "ws-signaling")]
+async fn offered_again_at_once(first: &str, room: Option<&str>) {
+    use crate::signaling::websocket::{SharedState, WebRtcEventBridge};
+    use remotemedia_core::transport::data::{participant::role, Participant, TransportData};
+    use remotemedia_types::RuntimeData;
+
+    let (executor, manifest) = echo();
+    let (events_tx, mut events) = tokio::sync::mpsc::channel(64);
+    let host = Arc::clone(&executor);
+    let state = Arc::new(SharedState::new_with_events(
+        config(room),
+        host,
+        manifest,
+        Some(events_tx),
+    ));
+    let mut guest = Guest::announced(Arc::clone(&state)).await;
+    let first = guest.ask_with(first).await;
+    let again = guest.ask_with(OFFER).await;
+    guest.reply(first).await;
+    let answered = guest.reply(again).await;
+    assert!(answered["error"].is_null(), "{answered}");
+
+    // Whatever the first peer still had to do is done.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let peer = state.server_peers.read().await["guest"].clone();
+    let session = peer.session_id().await.unwrap();
+    let other = Participant::new("other", role::CLIENT);
+    let other = executor
+        .join_session(&session, other)
+        .await
+        .expect("the session of the answered offer is open");
+    let hello = TransportData::new(RuntimeData::Text("hello".into()));
+    other.send(hello).await.unwrap();
+    let output = async {
+        loop {
+            if let WebRtcEventBridge::PipelineOutput { peer_id, data, .. } =
+                events.recv().await.unwrap()
+            {
+                return (peer_id, data);
+            }
+        }
+    };
+    let (peer_id, data) = tokio::time::timeout(Duration::from_secs(5), output)
+        .await
+        .expect("the peer is sent what its session puts out");
+    assert_eq!(peer_id, "guest");
+    assert!(matches!(data, RuntimeData::Text(text) if text == "hello"));
+    guest.leave().await;
+}
+
+/// Clients that each come once, under an id of their own, and to a room of
+/// their own when `rooms`: they join, are answered and hang up.
+#[cfg(feature = "ws-signaling")]
+async fn visitors(rooms: bool) {
+    use crate::peer_client::{PeerClient, PeerClientOptions, PeerEvent};
+    use crate::signaling::websocket::{handle_connection, SharedState};
+    use remotemedia_types::RuntimeData;
+
+    let (executor, manifest) = echo();
+    let state = Arc::new(SharedState::new(config(None), executor, manifest));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(handle_connection(stream, Arc::clone(&state)));
+        }
+    });
+    let visit = async |room: usize| {
+        let url = if rooms {
+            format!("{url}?room={room}")
+        } else {
+            url.clone()
+        };
+        let mut client = PeerClient::connect(&url, PeerClientOptions::default())
+            .await
+            .unwrap();
+        let answered = async {
+            loop {
+                match client.next_event().await.expect("the client is connected") {
+                    PeerEvent::DataChannelOpen => {
+                        let hello = RuntimeData::Text("hello".into());
+                        client.send_data(&hello).await.unwrap();
+                    }
+                    PeerEvent::Data { .. } => break,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), answered)
+            .await
+            .expect("the client is answered");
+        client.close().await.unwrap();
+    };
+    visit(0).await;
+    // A closed connection's own tasks take a second or two.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = tasks();
+    for room in 1..=4 {
+        visit(room).await;
+    }
+    returns_to(before).await;
+    server.abort();
+}
+
+#[cfg(feature = "ws-signaling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn visitors_leave_nothing_running() {
+    visitors(false).await;
+}
+
+#[cfg(feature = "ws-signaling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn visitors_of_rooms_that_ended_leave_nothing_running() {
+    visitors(true).await;
+}
+
+#[cfg(feature = "ws-signaling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_refused_and_offering_again_at_once_is_served() {
+    offered_again_at_once(REFUSED, None).await;
+}
+
+#[cfg(feature = "ws-signaling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_refused_in_a_room_and_offering_again_at_once_is_served() {
+    offered_again_at_once(REFUSED, Some("room")).await;
+}
+
+#[cfg(feature = "ws-signaling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_answered_and_offering_again_at_once_is_served() {
+    offered_again_at_once(OFFER, None).await;
+}
+
+#[cfg(feature = "ws-signaling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_answered_in_a_room_and_offering_again_at_once_is_served() {
+    offered_again_at_once(OFFER, Some("room")).await;
 }
 
 #[cfg(feature = "ws-signaling")]
@@ -138,28 +335,26 @@ async fn offers_refused_in_a_room_leave_nothing_running() {
     refused_on_one_websocket(Some("room")).await;
 }
 
-/// The client gets the first refusal as the status of its stream, but the
-/// server goes on to read what the client sends on it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn offers_refused_over_grpc_leave_nothing_running() {
-    use crate::generated::webrtc::{
-        signaling_request::Request, web_rtc_signaling_client::WebRtcSignalingClient,
-        web_rtc_signaling_server::WebRtcSignalingServer, AnnounceRequest, GetPeersRequest,
-        OfferRequest, SignalingRequest,
-    };
-    use crate::signaling::grpc::WebRtcSignalingService;
-    use tokio_stream::wrappers::TcpListenerStream;
+type GrpcClient = WebRtcSignalingClient<tonic::transport::Channel>;
 
+async fn grpc_server() -> (GrpcClient, tokio::task::JoinHandle<()>) {
     let (executor, manifest) = echo();
     let service = WebRtcSignalingService::new(config(None), executor, manifest);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(WebRtcSignalingServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener)),
-    );
+    let server = tonic::transport::Server::builder()
+        .add_service(WebRtcSignalingServer::new(service))
+        .serve_with_incoming(TcpListenerStream::new(listener));
+    let server = tokio::spawn(async move { server.await.unwrap() });
     let client = WebRtcSignalingClient::connect(url).await.unwrap();
+    (client, server)
+}
+
+/// The client gets the first refusal as the status of its stream, but the
+/// server goes on to read what the client sends on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_refused_over_grpc_leave_nothing_running() {
+    let (client, server) = grpc_server().await;
 
     let refused = async |offers: usize| {
         let mut client = client.clone();
