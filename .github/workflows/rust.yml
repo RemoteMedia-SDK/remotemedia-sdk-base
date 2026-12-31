@@ -64,3 +64,6 @@ jobs:
         run: cargo test -p remotemedia-sdk-base -p remotemedia-grpc -p remotemedia-webrtc --lib --bins --tests --no-fail-fast
       - name: cargo test --doc
         run: cargo test -p remotemedia-sdk-base -p remotemedia-grpc -p remotemedia-webrtc --doc --no-fail-fast
+      # Apart from the others: these tests keep real time, so nothing may run beside them.
+      - name: cargo test (telephony)
+        run: cargo test -p remotemedia-telephony -p remotemedia-telephony-server --no-fail-fast
