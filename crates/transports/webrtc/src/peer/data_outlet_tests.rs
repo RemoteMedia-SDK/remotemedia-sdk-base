@@ -63,15 +63,14 @@ async fn output_from_before_the_channel_opened_arrives_first_and_in_order() {
     let outlet = DataOutlet::awaiting_channel();
     outlet.send(text("one")).await.unwrap();
     outlet.send(text("two")).await.unwrap();
-    let (channel, mut received, peers) = channel().await;
+    let (channel, mut received, [near, far]) = channel().await;
     outlet.opened(channel).await;
     outlet.send(text("three")).await.unwrap();
     for expected in ["one", "two", "three"] {
         assert_eq!(next(&mut received).await, expected);
     }
-    for peer in peers {
-        peer.close().await.unwrap();
-    }
+    near.close().await.unwrap();
+    crate::test_support::closed_second(far.close().await);
 }
 
 #[tokio::test]

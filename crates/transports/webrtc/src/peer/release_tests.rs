@@ -266,7 +266,7 @@ async fn a_peer_that_vanishes_is_freed() {
     let connection = Arc::clone(client.connection());
     drop(client);
     server.outlives(remains).await;
-    connection.close().await.unwrap();
+    crate::test_support::closed_second(connection.close().await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

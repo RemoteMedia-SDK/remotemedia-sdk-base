@@ -124,7 +124,7 @@ impl LiveTransport {
     async fn close(self) {
         self.audio.shutdown().await.unwrap();
         self.transport.shutdown().await.unwrap();
-        self.receiver.close().await.unwrap();
+        crate::test_support::closed_second(self.receiver.close().await);
         let readers = std::mem::take(&mut *self.readers.lock().unwrap());
         for reader in readers {
             timeout(Duration::from_secs(5), reader)

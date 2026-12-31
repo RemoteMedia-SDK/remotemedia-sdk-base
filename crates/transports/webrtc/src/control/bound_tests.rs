@@ -360,7 +360,7 @@ async fn hello_cannot_select_another_session() {
     let result = timeout(Duration::from_secs(25), work).await;
     sender.close().await.unwrap();
     offer.close().await.unwrap();
-    answer.close().await.unwrap();
+    crate::test_support::closed_second(answer.close().await);
     mine.close().await.unwrap();
     theirs.close().await.unwrap();
     result.expect("bound control channel timed out");

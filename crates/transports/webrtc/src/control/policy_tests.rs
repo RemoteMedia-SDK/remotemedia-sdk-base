@@ -102,7 +102,7 @@ async fn live_control_case(policy: CopyPolicy) {
         .await;
     sender.close().await.unwrap();
     offer.close().await.unwrap();
-    answer.close().await.unwrap();
+    crate::test_support::closed_second(answer.close().await);
     session.close().await.unwrap();
     timeout(Duration::from_secs(5), session.wait())
         .await
