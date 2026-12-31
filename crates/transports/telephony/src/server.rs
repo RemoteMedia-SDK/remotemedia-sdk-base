@@ -74,7 +74,11 @@ const JITTER_DEPTH_PACKETS: usize = 4;
 /// Payload type of keypad digits when we make the offer.
 const OUR_TELEPHONE_EVENT: u8 = 101;
 const OUR_OPUS: u8 = 111;
-const ALLOW: &str = "INVITE, ACK, BYE, CANCEL, OPTIONS, UPDATE, INFO";
+const ALLOW: &str = "INVITE, ACK, BYE, CANCEL, OPTIONS, UPDATE, INFO, NOTIFY";
+/// How long a transfer may ring at its target.
+const TRANSFER_TIME: Duration = Duration::from_secs(90);
+/// The cause of a call that went on elsewhere.
+const TRANSFERRED_CAUSE: &str = "transferred";
 /// Why [`SipServer::shutdown`] ends calls.
 const SHUTDOWN_CAUSE: &str = "server_shutdown";
 const SERVER: &str = "RemoteMedia Telephony";
@@ -234,6 +238,15 @@ struct DialogState {
     on_hold: bool,
     /// An INVITE answered with 200 and not acknowledged yet.
     unacknowledged: Option<Unacknowledged>,
+    transfer: Option<Transfer>,
+}
+
+/// A transfer under way.
+struct Transfer {
+    /// The caller's phone said it will dial.
+    accepted: bool,
+    /// What it reports about that, as SIP status codes.
+    progress: mpsc::UnboundedSender<u16>,
 }
 
 struct Unacknowledged {
@@ -1299,6 +1312,7 @@ impl Inner {
                     our_offer: invite.offer.is_none(),
                     acked: acked_tx,
                 }),
+                transfer: None,
             }),
             remote: from,
             call: Arc::clone(&call),
@@ -1330,7 +1344,17 @@ impl Inner {
         self.repeat_until(response, request.destination, acked, move || {
             unanswered.end(EndCause::NoAck);
         });
-        tokio::spawn(Arc::clone(self).run_call(dialog, media, digits, max_duration));
+        let signalling = Arc::new(Signalling {
+            inner: Arc::clone(self),
+            dialog,
+        });
+        let _ = call.signalling.set(Arc::downgrade(&signalling));
+        tokio::spawn(async move {
+            let Signalling { inner, dialog } = &*signalling;
+            Arc::clone(inner)
+                .run_call(Arc::clone(dialog), media, digits, max_duration)
+                .await;
+        });
         Ok(active)
     }
 
@@ -1403,7 +1427,7 @@ impl Inner {
             if report.cause != EndCause::NoAck {
                 let _ = tokio::time::timeout_at(give_up_ack_at, dialog.acknowledged()).await;
             }
-            self.request(&dialog, "BYE").await;
+            self.request(&dialog, "BYE", "").await;
         }
         dialog.state().unacknowledged = None;
         self.state().dialogs.remove(&dialog.id);
@@ -1480,7 +1504,17 @@ impl Inner {
         }
         match request.method.as_str() {
             "BYE" => {
-                dialog.call.end(EndCause::CallerHangup);
+                // The caller's phone has gone over to the transfer's target.
+                let transferred = dialog
+                    .state()
+                    .transfer
+                    .as_ref()
+                    .is_some_and(|transfer| transfer.accepted);
+                dialog.call.end(if transferred {
+                    EndCause::Host(TRANSFERRED_CAUSE.into())
+                } else {
+                    EndCause::CallerHangup
+                });
                 self.respond(&request, 200, &[], None).await;
             }
             "INVITE" | "UPDATE" => self.receive_change(dialog, request, cseq).await,
@@ -1492,6 +1526,18 @@ impl Inner {
                 self.respond(&request, 200, &[], None).await;
             }
             "OPTIONS" => self.respond_options(&request).await,
+            "NOTIFY" => {
+                let status = match dialog.state().transfer.as_ref() {
+                    Some(transfer) => {
+                        if let Some(code) = transfer_progress(message) {
+                            let _ = transfer.progress.send(code);
+                        }
+                        200
+                    }
+                    None => 481,
+                };
+                self.respond(&request, status, &[], None).await;
+            }
             _ => {
                 let allow = [("Allow", ALLOW.to_string())];
                 self.respond(&request, 405, &allow, None).await;
@@ -1606,9 +1652,9 @@ impl Inner {
 
     /// Send a request in the call and repeat it until its final response,
     /// whose status is returned; `None` if none came.
-    async fn request(&self, dialog: &Dialog, method: &str) -> Option<u16> {
+    async fn request(&self, dialog: &Dialog, method: &str, headers: &str) -> Option<u16> {
         let branch = format!("z9hG4bK{}", uuid::Uuid::new_v4().simple());
-        let (message, next_hop, peer) = dialog.write_request(method, &branch);
+        let (message, next_hop, peer) = dialog.write_request(method, headers, &branch);
         let mut destination = resolve(&next_hop).await.unwrap_or(peer);
         if is_private(destination.ip()) && !is_private(peer.ip()) {
             // The caller named an address behind its NAT.
@@ -1653,6 +1699,107 @@ impl Inner {
     }
 }
 
+/// The signalling of an answered call, for its handles.
+pub(crate) struct Signalling {
+    inner: Arc<Inner>,
+    dialog: Arc<Dialog>,
+}
+
+impl Signalling {
+    /// See [`crate::CallHandle::transfer`].
+    pub async fn transfer(&self, target: &str) -> Result<()> {
+        let dialog = &self.dialog;
+        let scheme = target.split_once(':').map(|(scheme, _)| scheme);
+        let valid = matches!(scheme, Some("sip" | "sips" | "tel"))
+            && target.len() > 4
+            && !target
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"'));
+        if !valid {
+            return Err(Error::Sip(format!("{target:?} is not a SIP or tel URI")));
+        }
+        dialog.acknowledged().await;
+        let (progress, mut reports) = mpsc::unbounded_channel();
+        {
+            let mut state = dialog.state();
+            if state.transfer.is_some() {
+                return Err(Error::Session("a transfer is under way already".into()));
+            }
+            state.transfer = Some(Transfer {
+                accepted: false,
+                progress,
+            });
+        }
+        // Also when the host stops waiting.
+        let _done = OnDrop(|| dialog.state().transfer = None);
+
+        info!("call {}: transfer", dialog.call.call_id);
+        let headers = format!(
+            "Contact: {}\r\nRefer-To: <{target}>\r\nReferred-By: <{}>\r\n",
+            contact(&dialog.contact),
+            sip::uri(&dialog.local),
+        );
+        match self.inner.request(dialog, "REFER", &headers).await {
+            Some(200..=299) => {}
+            Some(status) => return Err(Error::TransferFailed(status)),
+            None => return Err(Error::TransferFailed(408)),
+        }
+        if let Some(transfer) = &mut dialog.state().transfer {
+            transfer.accepted = true;
+        }
+        let mut ending = dialog.call.ending.subscribe();
+        let answered = async {
+            while let Some(status) = reports.recv().await {
+                if status >= 200 {
+                    return status;
+                }
+            }
+            408
+        };
+        let status = tokio::select! {
+            status = tokio::time::timeout(TRANSFER_TIME, answered) => status.unwrap_or(408),
+            _ = until(&mut ending, Option::is_some) => {
+                let transferred = EndCause::Host(TRANSFERRED_CAUSE.into());
+                return match &*dialog.call.ending.borrow() {
+                    Some((cause, _)) if *cause == transferred => Ok(()),
+                    _ => Err(Error::Session("the call ended before its transfer".into())),
+                };
+            }
+        };
+        if !(200..300).contains(&status) {
+            return Err(Error::TransferFailed(status));
+        }
+        dialog.call.end(EndCause::Host(TRANSFERRED_CAUSE.into()));
+        Ok(())
+    }
+}
+
+/// Runs its function at the end of the scope.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// What a NOTIFY says about a transfer: the status line in its body, or its
+/// end without one.
+fn transfer_progress(notify: &SipMessage) -> Option<u16> {
+    let status = notify
+        .body
+        .trim_start()
+        .strip_prefix("SIP/2.0 ")
+        .and_then(|rest| rest.get(..3)?.parse().ok());
+    let over = notify
+        .header("subscription-state")
+        .is_some_and(|state| state.trim_start().starts_with("terminated"));
+    match status {
+        Some(status) if status >= 200 || !over => Some(status),
+        _ => over.then_some(408),
+    }
+}
+
 impl Dialog {
     fn state(&self) -> MutexGuard<'_, DialogState> {
         self.state
@@ -1674,7 +1821,12 @@ impl Dialog {
 
     /// A request in this call, the URI it is to be sent to, and the caller's
     /// last known address.
-    fn write_request(&self, method: &str, branch: &str) -> (String, String, SocketAddr) {
+    fn write_request(
+        &self,
+        method: &str,
+        headers: &str,
+        branch: &str,
+    ) -> (String, String, SocketAddr) {
         let mut state = self.state();
         state.local_cseq += 1;
         let mut routes = state.route_set.clone();
@@ -1700,7 +1852,7 @@ impl Dialog {
         }
         message.push_str(&format!(
             "From: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {} {method}\r\n\
-             User-Agent: {SERVER}\r\nContent-Length: 0\r\n\r\n",
+             User-Agent: {SERVER}\r\n{headers}Content-Length: 0\r\n\r\n",
             self.local, self.remote, self.id.call_id, state.local_cseq
         ));
         (message, next_hop, state.peer)

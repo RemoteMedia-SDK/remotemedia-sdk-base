@@ -134,6 +134,18 @@ impl Phone {
         message
     }
 
+    /// Answer a request of the server.
+    async fn answer(&self, request: &str, status: &str) {
+        let copied: String = ["Via", "From", "To", "Call-ID", "CSeq"]
+            .iter()
+            .map(|name| format!("{name}: {}\r\n", header(request, name)))
+            .collect();
+        self.send(&format!(
+            "SIP/2.0 {status}\r\n{copied}Content-Length: 0\r\n\r\n"
+        ))
+        .await;
+    }
+
     async fn silent_for(&self, time: Duration) {
         let mut buf = [0; 4096];
         if let Ok(Ok((len, _))) = timeout(time, self.sip.recv_from(&mut buf)).await {
@@ -332,16 +344,7 @@ async fn hanging_up_repeats_the_bye_until_it_is_answered() {
     let report = timeout(SECOND, call.handle().ended()).await.unwrap();
     assert_eq!(report.cause, EndCause::Host("agent_done".into()));
     assert!(!hangup.is_finished());
-    phone
-        .send(&format!(
-            "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: hangup\r\n\
-             CSeq: {}\r\nContent-Length: 0\r\n\r\n",
-            header(&bye, "Via"),
-            header(&bye, "From"),
-            header(&bye, "To"),
-            header(&bye, "CSeq"),
-        ))
-        .await;
+    phone.answer(&bye, "200 OK").await;
     assert_eq!(timeout(SECOND, hangup).await.unwrap().unwrap(), report);
     phone.silent_for(2 * SECOND).await;
 }
@@ -640,6 +643,115 @@ async fn an_invite_without_sdp_gets_an_offer() {
         Some(CallEvent::Answered { .. })
     ));
     assert!(phone.hear(Duration::from_millis(500)).await.len() > 15);
+}
+
+#[tokio::test]
+async fn a_transfer_ends_the_call_when_its_target_answers() {
+    let server = server(config()).await;
+    let mut phone = Phone::new(&server, "transfer").await;
+    let mut call = phone.call(&server, AcceptOptions::new(echo())).await;
+    assert!(matches!(
+        call.handle().transfer("sip:a@b>\r\nX: y").await,
+        Err(Error::Sip(_))
+    ));
+    let mut cseq = 1;
+    for (outcome, state) in [("486 Busy Here", "terminated"), ("200 OK", "terminated")] {
+        let handle = call.handle();
+        let transfer = tokio::spawn(async move { handle.transfer("tel:+15550111").await });
+        let refer = phone.expect("REFER sip:a@127.0.0.1").await;
+        assert_eq!(header(&refer, "Refer-To"), "<tel:+15550111>");
+        phone.answer(&refer, "202 Accepted").await;
+        for (progress, state) in [("100 Trying", "active;expires=60"), (outcome, state)] {
+            cseq += 1;
+            let body = format!("SIP/2.0 {progress}\r\n");
+            let headers = format!(
+                "Event: refer\r\nSubscription-State: {state}\r\n\
+                 Content-Type: message/sipfrag\r\n"
+            );
+            phone
+                .send(&phone.message("NOTIFY", cseq, &headers, &body))
+                .await;
+            phone.expect("SIP/2.0 200").await;
+        }
+        let result = timeout(SECOND, transfer).await.unwrap().unwrap();
+        if outcome.starts_with("486") {
+            assert!(matches!(result, Err(Error::TransferFailed(486))));
+            assert_eq!(server.active_calls(), 1);
+        } else {
+            result.unwrap();
+        }
+    }
+    phone.expect("BYE").await;
+    let report = end_of(&mut call).await;
+    assert_eq!(report.cause, EndCause::Host("transferred".into()));
+}
+
+/// Whatever is thrown at the port, in and out of a call, the server and the
+/// call stay up.
+#[tokio::test(flavor = "multi_thread")]
+async fn garbage_does_not_stop_the_server() {
+    let mut config = config();
+    config.media_timeout_ms = 0;
+    let server = server(config).await;
+    let mut phone = Phone::new(&server, "garbage").await;
+    let call = phone.call(&server, AcceptOptions::new(echo())).await;
+    let refusing = server.clone();
+    tokio::spawn(async move { while refusing.next_call().await.is_some() {} });
+
+    let sdp = phone.sdp("sendrecv");
+    let mut stranger = Phone::new(&server, "stranger").await;
+    let mut seeds = Vec::new();
+    for method in [
+        "INVITE", "ACK", "CANCEL", "OPTIONS", "UPDATE", "INFO", "NOTIFY",
+    ] {
+        let headers = "Content-Type: application/sdp\r\nRecord-Route: <sip:127.0.0.1;lr>\r\n\
+                       Session-Expires: 90\r\nSupported: timer\r\n";
+        seeds.push(phone.message(method, 50, headers, &sdp));
+        seeds.push(stranger.message(method, 1, headers, &sdp));
+    }
+    stranger.to_tag = phone.to_tag.clone();
+    seeds.push(stranger.message("BYE", 9, "", ""));
+    // A repeatable random sequence.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below.max(1) as u64) as usize
+    };
+    let noise = b"\r\n\0;:,<>\"@=[]\\ %\xff9az";
+    for round in 0..20_000 {
+        let mut bytes = seeds[random(seeds.len())].clone().into_bytes();
+        for _ in 0..=random(6) {
+            let at = random(bytes.len());
+            match random(4) {
+                0 => bytes[at] = noise[random(noise.len())],
+                1 => bytes.insert(at, noise[random(noise.len())]),
+                2 => bytes.truncate(at.max(1)),
+                _ => {
+                    let end = (at + random(40)).min(bytes.len());
+                    bytes.drain(at..end);
+                }
+            }
+            if bytes.is_empty() {
+                bytes.push(b'x');
+            }
+        }
+        stranger.sip.send_to(&bytes, stranger.server).await.unwrap();
+        let rtp = &bytes[..random(60).min(bytes.len())];
+        phone.rtp.send_to(rtp, phone.media.unwrap()).await.unwrap();
+        if round % 50 == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    tokio::time::sleep(SECOND).await;
+    let after = Phone::new(&server, "after").await;
+    after.send(&after.message("OPTIONS", 1, "", "")).await;
+    after.expect("SIP/2.0 200").await;
+    let hangup = tokio::spawn(async move { call.handle().ended().await });
+    server.shutdown(Duration::from_millis(100)).await;
+    let report = timeout(SECOND, hangup).await.unwrap().unwrap();
+    assert_eq!(report.cause, EndCause::Host("server_shutdown".into()));
 }
 
 #[tokio::test]

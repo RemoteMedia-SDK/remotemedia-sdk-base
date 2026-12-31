@@ -3,10 +3,12 @@
 
 use crate::media_loop::MediaUpdate;
 use crate::metrics::{CallCounters, CallStats};
+use crate::server::Signalling;
 use crate::tap::CallTap;
+use crate::{Error, Result};
 use remotemedia_core::transport::session_control::SessionControl;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, watch};
 use tracing::warn;
@@ -151,6 +153,8 @@ pub(crate) struct Call {
     /// Our BYE was answered or given up, or none was needed.
     pub closed: watch::Sender<bool>,
     last_digit: Mutex<Option<(char, bool, Instant)>>,
+    /// Set when the call is answered; gone when it is over.
+    pub signalling: OnceLock<Weak<Signalling>>,
 }
 
 impl Call {
@@ -179,6 +183,7 @@ impl Call {
             report: watch::channel(None).0,
             closed: watch::channel(false).0,
             last_digit: Mutex::new(None),
+            signalling: OnceLock::new(),
         });
         (call, receiver)
     }
@@ -383,6 +388,20 @@ impl CallHandle {
             .wait_for(|closed| *closed)
             .await;
         report
+    }
+
+    /// Have the caller's side call `target` (`sip:+4930123456@example.com`,
+    /// `tel:+4930123456`) in place of this call: a blind transfer (REFER).
+    /// The call goes on until the target answers and then ends with the
+    /// cause `Host("transferred")`. On an error it just goes on: refused, not
+    /// answered in 90 s, or not possible with this carrier
+    /// ([`crate::Error::TransferFailed`]).
+    pub async fn transfer(&self, target: &str) -> Result<()> {
+        let signalling = self.call.signalling.get().and_then(Weak::upgrade);
+        match signalling {
+            Some(signalling) => signalling.transfer(target).await,
+            None => Err(Error::Session("the call is over".into())),
+        }
     }
 
     /// Wait for the call to end, whoever ends it.

@@ -11,6 +11,7 @@
 //! | `hangup_ms=5000` | hang up this long after the answer |
 //! | `media_timeout_ms=30000` | when a silent caller is given up |
 //! | `record=DIR` | write both directions of each call, 16 bit mono |
+//! | `transfer=sip:...` | where `*` sends the caller |
 //!
 //! `#` hangs up. Events and the final report go to the standard output.
 
@@ -31,6 +32,7 @@ struct Line {
     reject: Option<u16>,
     hangup: Option<Duration>,
     record: Option<String>,
+    transfer: Option<String>,
 }
 
 #[tokio::main]
@@ -77,6 +79,7 @@ async fn main() -> AnyResult<()> {
         reject: number("reject")?.map(u16::try_from).transpose()?,
         hangup: millis("hangup_ms")?,
         record: args.get("record").cloned(),
+        transfer: args.get("transfer").cloned(),
     });
 
     let server = SipServer::bind(config, Arc::new(PipelineExecutor::new()?)).await?;
@@ -140,6 +143,14 @@ impl Line {
                 }
                 (CallEvent::Digit { digit: '#', .. }, _) => {
                     tokio::spawn(async move { handle.hangup("hash_key").await });
+                }
+                (CallEvent::Digit { digit: '*', .. }, _) => {
+                    if let Some(target) = self.transfer.clone() {
+                        let id = id.clone();
+                        tokio::spawn(async move {
+                            println!("{id} transfer: {:?}", handle.transfer(&target).await);
+                        });
+                    }
                 }
                 _ => {}
             }

@@ -34,6 +34,11 @@ pub enum Error {
     #[error("the caller cancelled the call")]
     CallCancelled,
 
+    /// A transfer did not come about: the status its target or the caller's
+    /// phone gave, 408 if nobody answered.
+    #[error("the transfer failed with status {0}")]
+    TransferFailed(u16),
+
     /// Pipeline integration failed.
     #[error("pipeline error: {0}")]
     Pipeline(String),
