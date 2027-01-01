@@ -19,4 +19,4 @@
 - [x] 4.2 Connections that lead back in the Node.js README.
 
 ### 5. Other repositories
-- [ ] 5.1 remotemedia-scaling: when a pipeline is split, carry the mark or refuse a back connection between two parts.
+- [ ] 5.1 Hosts that split a pipeline over several processes: carry the mark, or refuse a back connection between two parts.
