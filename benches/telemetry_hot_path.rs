@@ -41,6 +41,7 @@ fn telemetry() -> SessionTelemetry {
             from_port: None,
             to_port: None,
             edge_transport: None,
+            back: false,
         }],
         ..Default::default()
     };

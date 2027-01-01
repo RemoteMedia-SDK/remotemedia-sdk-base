@@ -300,3 +300,24 @@ async fn full_loopback_is_reported_to_streaming_callbacks() {
     );
     router.shutdown_nodes().await;
 }
+
+/// This router waits for a full node queue in its one loop, so a circle could
+/// stop it: a back connection is refused when the session opens.
+#[tokio::test]
+async fn a_back_connection_is_refused() {
+    let mut manifest = manifest(&[("a", false), ("b", false)], &[("a", "b"), ("b", "a")]);
+    manifest.connections[1].back = true;
+    let session = StreamSession::new("grpc-back".into(), manifest, 0, None, None);
+    let (client_tx, _client_rx) = mpsc::channel(8);
+    let refused = SessionRouter::new(
+        "grpc-back".into(),
+        Arc::new(StreamingNodeRegistry::new()),
+        Arc::new(Mutex::new(session)),
+        client_tx,
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().contains("'b' -> 'a'"), "{refused}");
+}

@@ -1,16 +1,21 @@
 //! Admit owners before they enter a node's input/filter/control queues.
-use super::{RuntimeData, SessionControl};
+use super::{back_links::Trips, RuntimeData, SessionControl};
 use crate::transport::origin::Routed;
 use crate::{
     telemetry::{approx_payload_bytes, EdgeCell, SessionTelemetry},
     Error, Result,
 };
 use remotemedia_types::BufferBudget;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::mpsc;
 
 pub(super) fn channels<'a>(
     node_ids: impl Iterator<Item = &'a String>,
+    fed_back: &HashSet<&str>,
+    trips: Option<Trips>,
     allocators: &HashMap<String, Arc<remotemedia_types::BoundOutputAllocator>>,
 ) -> (
     HashMap<String, InputQueue>,
@@ -19,11 +24,13 @@ pub(super) fn channels<'a>(
     let mut senders = HashMap::new();
     let mut receivers = HashMap::new();
     for node_id in node_ids {
-        let (sender, receiver) = mpsc::channel(super::NODE_INPUT_CAPACITY);
+        let (sender, receiver) =
+            mpsc::channel(super::input_capacity(fed_back.contains(&**node_id)));
         senders.insert(
             node_id.clone(),
             InputQueue {
-                sender,
+                sender: Lane::Forward(sender),
+                trips: trips.clone(),
                 node_id: node_id.clone(),
                 budget: allocators
                     .get(node_id)
@@ -37,17 +44,47 @@ pub(super) fn channels<'a>(
 }
 
 #[derive(Clone)]
+pub(super) enum Lane {
+    /// Waits while the queue is full, and keeps it open.
+    Forward(mpsc::Sender<Routed>),
+    /// A back connection. In a circle two full queues would wait for each
+    /// other for ever, so a full queue refuses the frame; and two open queues
+    /// would keep each other open, so this does not (see [`BackLinks`]).
+    ///
+    /// [`BackLinks`]: super::back_links::BackLinks
+    Back(mpsc::WeakSender<Routed>),
+}
+
+impl Lane {
+    pub(super) fn downgrade(&self) -> mpsc::WeakSender<Routed> {
+        match self {
+            Lane::Forward(sender) => sender.downgrade(),
+            Lane::Back(sender) => sender.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct InputQueue {
-    pub(super) sender: mpsc::Sender<Routed>,
+    pub(super) sender: Lane,
+    pub(super) trips: Option<Trips>,
     pub(super) budget: Option<BufferBudget>,
     pub(super) node_id: String,
 }
 
 impl InputQueue {
+    /// This queue as a back connection reaches it.
+    pub(super) fn back(&self) -> Self {
+        Self {
+            sender: Lane::Back(self.sender.downgrade()),
+            ..self.clone()
+        }
+    }
+
     // Receipts survive dequeue, filtering, execution and downstream retention.
     // A cancelled send drops its receipt; it never waits for budget capacity.
     async fn send_observed(&self, routed: Routed, edge: Option<&EdgeCell>) -> Result<bool> {
-        let Routed { data, origin } = routed;
+        let Routed { data, origin, trip } = routed;
         let data = match &self.budget {
             Some(budget) => budget.admit(data).map_err(|error| {
                 Error::Execution(format!(
@@ -59,12 +96,31 @@ impl InputQueue {
             // input, which must never deep-copy legacy Vec audio.
             None => data.into_shared(),
         };
-        match self.sender.try_send(Routed::new(data, origin)) {
+        let trip = trip.or_else(|| self.trips.as_ref().and_then(Trips::start));
+        let routed = Routed::new(data, origin).on(trip);
+        let sender = match &self.sender {
+            Lane::Forward(sender) => sender,
+            Lane::Back(sender) => {
+                let Some(sender) = sender.upgrade() else {
+                    return Ok(false);
+                };
+                return match sender.try_send(routed) {
+                    Ok(()) => Ok(true),
+                    Err(mpsc::error::TrySendError::Closed(_)) => Ok(false),
+                    Err(mpsc::error::TrySendError::Full(_)) => Err(Error::Execution(format!(
+                        "node '{}' has {} inputs waiting: a back connection does not wait, the frame was refused",
+                        self.node_id,
+                        sender.max_capacity()
+                    ))),
+                };
+            }
+        };
+        match sender.try_send(routed) {
             Ok(()) => Ok(true),
             Err(mpsc::error::TrySendError::Closed(_)) => Ok(false),
             Err(mpsc::error::TrySendError::Full(data)) => {
                 let _stall = edge.map(Stall::new);
-                Ok(self.sender.send(data).await.is_ok())
+                Ok(sender.send(data).await.is_ok())
             }
         }
     }
@@ -142,7 +198,8 @@ mod tests {
         let budget = BufferBudget::new(owners, bytes);
         (
             InputQueue {
-                sender,
+                sender: Lane::Forward(sender),
+                trips: None,
                 budget: Some(budget.clone()),
                 node_id: "test".into(),
             },
@@ -155,7 +212,8 @@ mod tests {
     async fn unbudgeted_queue_promotes_legacy_vec_audio_without_copying() {
         let (sender, mut receiver) = mpsc::channel(1);
         let queue = InputQueue {
-            sender,
+            sender: Lane::Forward(sender),
+            trips: None,
             budget: None,
             node_id: "test".into(),
         };

@@ -484,7 +484,21 @@ pub struct Connection {
     /// `None` leaves the choice to the deployment. Ignored in one process.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub edge_transport: Option<String>,
+
+    /// This connection hands results back to a node that comes earlier, for
+    /// example from a worker node to the node that asked it. It closes a
+    /// circle on purpose: it does not count for the order of the nodes, nor
+    /// for where the pipeline begins and ends, and it delivers like any other
+    /// connection, except that it never waits: when the target's queue is
+    /// full, the frame is refused, and reported and counted as dropped. Every
+    /// other circle is refused. Only streaming sessions have back connections.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub back: bool,
 }
+
+/// Added to the error about a circle without a back connection.
+pub(crate) const BACK_HINT: &str =
+    "if one of these connections hands results back to an earlier node, mark it with \"back\": true";
 
 fn default_required() -> bool {
     true

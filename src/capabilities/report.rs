@@ -131,6 +131,9 @@ pub struct ConnectionReport {
     pub from_port: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_port: Option<String>,
+    /// Hands results back to an earlier node.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
     /// No capability mismatch and both endpoints exist.
     pub ok: bool,
     /// Resolved constraints at both ends, when either side declares any.
@@ -244,6 +247,8 @@ pub fn validate_manifest_report(
     let edges: Vec<(String, String)> = manifest
         .connections
         .iter()
+        // A back connection settles no format; it is checked below.
+        .filter(|c| !c.back)
         .filter(|c| node_ids.contains(c.from.as_str()) && node_ids.contains(c.to.as_str()))
         .map(|c| (c.from.clone(), c.to.clone()))
         .collect();
@@ -292,6 +297,7 @@ pub fn validate_manifest_report(
             to: conn.to.clone(),
             from_port: conn.from_port.clone(),
             to_port: conn.to_port.clone(),
+            back: conn.back,
             ok: true,
             ..Default::default()
         };
@@ -576,6 +582,7 @@ mod tests {
                     from_port: None,
                     to_port: None,
                     edge_transport: None,
+                    back: false,
                 })
                 .collect(),
             ..Default::default()

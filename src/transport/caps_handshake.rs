@@ -186,7 +186,8 @@ pub fn negotiate(
         .collect();
     let mut upstream: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut downstream: HashMap<&str, Vec<&str>> = HashMap::new();
-    for c in &manifest.connections {
+    // A back connection settles no format; it is checked below.
+    for c in manifest.connections.iter().filter(|c| !c.back) {
         let (f, t) = (c.from.as_str(), c.to.as_str());
         if nodes.contains_key(f) && nodes.contains_key(t) {
             upstream.entry(t).or_default().push(f);

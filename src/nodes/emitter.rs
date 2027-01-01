@@ -30,6 +30,7 @@
 use crate::data::RuntimeData;
 use crate::telemetry::SessionTelemetry;
 use crate::transport::origin::{Origin, Roster, Routed};
+use crate::transport::session_router::{Trip, Trips};
 use crate::{Error, Result};
 use remotemedia_traits::runtime_context::InitializeContextRead;
 use std::sync::atomic::Ordering::Relaxed;
@@ -66,6 +67,8 @@ struct Shared {
     /// The instance belongs to a self-driven node: when its body returns,
     /// the node has finished producing.
     self_driven: std::sync::atomic::AtomicBool,
+    /// Set in a session with back connections.
+    trips: std::sync::OnceLock<Trips>,
 }
 
 /// A node instance's handle onto its own output edge. Cheap to clone; every
@@ -111,6 +114,7 @@ impl Emitter {
                 state: parking_lot::Mutex::new(state),
                 changed: tokio::sync::Notify::new(),
                 self_driven: std::sync::atomic::AtomicBool::new(false),
+                trips: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -190,6 +194,15 @@ impl Emitter {
         self.shared.self_driven.store(true, Relaxed);
     }
 
+    /// Emitted frames count as under way (see [`Trips`]).
+    pub(crate) fn track(&self, trips: Trips) {
+        let _ = self.shared.trips.set(trips);
+    }
+
+    fn trip(&self) -> Option<Trip> {
+        self.shared.trips.get().and_then(Trips::start)
+    }
+
     /// The node's background body returned. On a self-driven instance the
     /// node has finished producing, so the emitter closes. An ordinary node
     /// keeps its emitter: it still replies to inputs and may emit from them.
@@ -254,7 +267,7 @@ impl Emitter {
                 Target::Pending => changed.await,
             }
         };
-        tx.send(Routed::new(data, origin))
+        tx.send(Routed::new(data, origin).on(self.trip()))
             .await
             .map_err(|_| self.stopped())?;
         count(&telemetry);
@@ -277,7 +290,7 @@ impl Emitter {
             Target::Ready(Err(error)) => return Err(TryEmitError::Rejected(data, error)),
             Target::Ready(Ok(target)) => target,
         };
-        match tx.try_send(Routed::new(data, origin)) {
+        match tx.try_send(Routed::new(data, origin).on(self.trip())) {
             Ok(()) => {
                 count(&telemetry);
                 Ok(())

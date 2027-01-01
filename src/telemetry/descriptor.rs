@@ -113,6 +113,9 @@ pub struct EdgeDescriptor {
     pub to: String,
     pub to_port: Option<String>,
     pub kind: EdgeKind,
+    /// The connection hands results back to an earlier node.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
 }
 
 impl SessionDescriptor {
@@ -126,6 +129,7 @@ impl SessionDescriptor {
         registry: &StreamingNodeRegistry,
         queue_capacity: QueueCapacity,
     ) -> Self {
+        let fed_back = crate::transport::session_router::fed_back(manifest);
         let nodes = manifest
             .nodes
             .iter()
@@ -157,7 +161,15 @@ impl SessionDescriptor {
                     input_ports,
                     capabilities,
                     params: redact_params(&n.params),
-                    queue_capacity: queue_capacity.clone(),
+                    queue_capacity: if fed_back.contains(n.id.as_str()) {
+                        // See `session_router::input_capacity`.
+                        QueueCapacity {
+                            input: queue_capacity.fanout,
+                            ..queue_capacity.clone()
+                        }
+                    } else {
+                        queue_capacity.clone()
+                    },
                     implementation: registry.implementation(&n.node_type),
                     params_hash: params_hash(&n.params),
                 }
@@ -183,6 +195,7 @@ impl SessionDescriptor {
                     PortKind::Stream => EdgeKind::Stream,
                     PortKind::Snapshot => EdgeKind::Snapshot,
                 },
+                back: conn.back,
             });
         }
         for src in &graph.sources {
@@ -193,6 +206,7 @@ impl SessionDescriptor {
                 to: src.clone(),
                 to_port: None,
                 kind: EdgeKind::Ingress,
+                back: false,
             });
         }
         let sinks: HashSet<&String> = graph.sinks.iter().collect();
@@ -205,6 +219,7 @@ impl SessionDescriptor {
                     to: CLIENT_NODE_ID.into(),
                     to_port: None,
                     kind: EdgeKind::Egress,
+                    back: false,
                 });
             }
         }

@@ -197,6 +197,30 @@ const result = await session.recvOutput();
 await session.close();
 ```
 
+### Connections that lead back
+
+Connections form a graph without circles. To hand results back to an earlier
+node, for example from a worker node to the node that asked it, mark that one
+connection:
+
+```typescript
+connections: [
+  { from: 'dialog', from_port: 'work', to: 'worker' },
+  { from: 'worker', to: 'dialog', back: true },
+  { from: 'dialog', to: 'speech' },
+]
+```
+
+- It delivers like any other connection, but never waits: when the target has
+  1024 inputs waiting, the frame is refused, counted as a drop and reported as
+  an error of the target.
+- It does not count for the order of the nodes or for where the pipeline begins
+  and ends. What `worker` emits goes to `dialog`, not to the client, and
+  `dialog` still takes the client's input, as nothing else feeds it.
+- When the session's input ends, results on their way are still delivered.
+- Only streaming sessions have back connections. Executors that run every node
+  once, and gRPC `StreamPipeline` sessions, refuse them.
+
 ## Type Generation
 
 TypeScript types are auto-generated from the Rust node registry:
