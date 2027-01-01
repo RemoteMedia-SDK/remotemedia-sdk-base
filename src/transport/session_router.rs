@@ -60,6 +60,8 @@ mod source_completion_tests;
 #[cfg(test)]
 mod source_drain_tests;
 #[cfg(test)]
+mod stop_race_tests;
+#[cfg(test)]
 mod task_failure_tests;
 
 use crate::capabilities::ResolutionContext;
@@ -2559,19 +2561,15 @@ impl SessionRouter {
                         if filter_profile.discard_pending(&request) {
                             filter_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         }
-                        // The main task fires the call's token with it.
-                        filter_slot.record(request);
-                        // Try to fire the cancel. If a node currently
+                        // Try to fire the cancel; the main task fires the
+                        // call's token with it. If a node currently
                         // holds a `ProtectGuard` (e.g. the chat
                         // backend mid-non-cancelable-tool-call) the
-                        // gate is closed and `try_cancel` returns
+                        // gate is closed and this returns
                         // false; we still forward the envelope to
                         // `process_control_message` so any &self
                         // state-clearing logic runs.
-                        let cancelled = filter_cancel.try_cancel();
-                        if !cancelled {
-                            filter_slot.forget();
-                        }
+                        let cancelled = filter_slot.cancel(&filter_cancel, request);
                         if cancelled {
                             tracing::debug!(
                                 session_id = %filter_session_id,
@@ -2611,16 +2609,14 @@ impl SessionRouter {
                     // Latest input wins. A plain data input (aux envelopes
                     // are excluded above) preempts the in-flight call
                     // instead of queueing behind it. The new input always
-                    // runs: it is sent after any bump. `try_cancel` honours
+                    // runs: it is sent after any bump. The cancel honours
                     // ProtectGuard, and is a no-op when nothing is in flight.
                     let request =
                         filter_profile.request(remotemedia_traits::CancelReason::Superseded, None);
                     if filter_profile.discard_pending(&request) {
                         filter_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
-                    filter_slot.record(request);
-                    if !filter_cancel.try_cancel() {
-                        filter_slot.forget();
+                    if !filter_slot.cancel(&filter_cancel, request) {
                         tracing::info!(
                             session_id = %filter_session_id,
                             node_id = %filter_node_id,
@@ -2884,20 +2880,27 @@ impl SessionRouter {
                 children.add_draining("pacer", stop, handle);
             }
             let drain = loop {
-                let input = tokio::select! {
+                let (generation, input) = tokio::select! {
                     biased;
                     _ = shutdown.changed() => break false,
-                    Some(control) = control_rx.recv() => control,
+                    Some(control) = control_rx.recv() => (None, control),
                     input = filt_rx.recv() => match input {
-                        Some((generation, input)) if generation == input_generation.load(std::sync::atomic::Ordering::Acquire) => input,
-                        Some(_) => {
-                            // Superseded by a barge-in.
-                            cell.discarded.fetch_add(1, RELAXED);
-                            continue;
-                        }
+                        Some((generation, input)) => (Some(generation), input),
                         None => break true,
                     },
                 };
+                // From here on a cancel is for this input, although its call
+                // does not run yet. Taken before the generation check: a
+                // barge that drops queued inputs bumps the generation first,
+                // so it is seen by the check or by the call.
+                let taken_up = main_call_slot.take_up(&main_cancel);
+                if generation.is_some_and(|generation| {
+                    generation != input_generation.load(std::sync::atomic::Ordering::Acquire)
+                }) {
+                    // Superseded by a barge-in.
+                    cell.discarded.fetch_add(1, RELAXED);
+                    continue;
+                }
                 // The participant whose input this is; outputs of this call inherit it.
                 let Routed {
                     data: input,
@@ -3176,9 +3179,8 @@ impl SessionRouter {
                 // branch futures: its callbacks (a plugin's `cancel_call`, a
                 // worker's cancel frame) run before the call's future is
                 // dropped.
-                let notified = main_cancel.notified();
                 let cancelled_by = async {
-                    notified.await;
+                    main_cancel.cancelled_since(taken_up).await;
                     main_call_slot.fire(
                         node_ref,
                         remotemedia_traits::CancelReason::CallerCancelled,

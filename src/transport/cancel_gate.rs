@@ -10,8 +10,10 @@
 //!
 //! - The router holds one `Arc<CancelGate>` per (session, node) and
 //!   wires it into both the barge-filter task (publisher of cancels)
-//!   and the dispatch `tokio::select!` (consumer of cancels via
-//!   [`CancelGate::notified`]).
+//!   and the dispatch `tokio::select!` (consumer of cancels). The
+//!   consumer notes [`CancelGate::cancels`] as it takes up an input and
+//!   waits with [`CancelGate::cancelled_since`], so a cancel that arrives
+//!   before the call runs still stops it.
 //! - The router's barge-filter calls [`CancelGate::try_cancel`] when a
 //!   `barge_in` envelope arrives. If the protection counter is
 //!   non-zero the call is a no-op and returns `false` — the in-flight
@@ -30,7 +32,7 @@
 //! protection arrives too late (acceptable — the node hadn't entered
 //! its critical section yet).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -38,11 +40,13 @@ use tokio::sync::Notify;
 ///
 /// Construct with [`CancelGate::new`] (returns a fresh, unprotected
 /// gate), share via `Arc`. Cheap to clone; size is one `Notify` plus
-/// one `AtomicUsize`.
+/// two counters.
 #[derive(Debug)]
 pub struct CancelGate {
     notify: Notify,
     protected: AtomicUsize,
+    /// Cancels let through so far.
+    cancels: AtomicU64,
 }
 
 impl CancelGate {
@@ -51,6 +55,7 @@ impl CancelGate {
         Self {
             notify: Notify::new(),
             protected: AtomicUsize::new(0),
+            cancels: AtomicU64::new(0),
         }
     }
 
@@ -83,7 +88,7 @@ impl CancelGate {
         if self.is_protected() {
             return false;
         }
-        self.notify.notify_waiters();
+        self.cancel_force();
         true
     }
 
@@ -93,15 +98,36 @@ impl CancelGate {
     /// even a non-cancelable tool must yield. Normal barge handling
     /// uses [`try_cancel`].
     pub fn cancel_force(&self) {
+        // Count first: a waiter that misses the wake sees the count.
+        self.cancels.fetch_add(1, Ordering::AcqRel);
         self.notify.notify_waiters();
+    }
+
+    /// How many cancels this gate has let through: the mark to pass to
+    /// [`CancelGate::cancelled_since`].
+    pub fn cancels(&self) -> u64 {
+        self.cancels.load(Ordering::Acquire)
+    }
+
+    /// Resolves once a cancel has been let through after `mark` was taken,
+    /// also when that happened before this future was created or polled. A
+    /// cancel counted in `mark` does not resolve it.
+    pub async fn cancelled_since(&self, mark: u64) {
+        loop {
+            let notified = self.notify.notified();
+            if self.cancels() != mark {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Wait for the next cancel notification.
     ///
     /// Returns a future suitable for `tokio::select!`. Mirror of
-    /// `Notify::notified`. The future is fused — if the gate is
-    /// notified before this future is awaited, the wait may still
-    /// block (same `Notify` semantics as upstream).
+    /// `Notify::notified`: a cancel that came before this call is not
+    /// seen. Work that can be cancelled before it waits uses
+    /// [`CancelGate::cancelled_since`].
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
@@ -187,6 +213,30 @@ mod tests {
         // Should not panic / hang. We don't observe the wake (no
         // waiters in this synchronous test) but we exercise the path.
         gate.cancel_force();
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_wait_is_seen_and_an_earlier_one_is_not() {
+        let gate = CancelGate::new();
+        let first = gate.cancels();
+        assert!(gate.try_cancel());
+        gate.cancelled_since(first).await;
+
+        let second = gate.cancels();
+        let wait = gate.cancelled_since(second);
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert!(gate.try_cancel());
+        wait.await;
+    }
+
+    #[test]
+    fn a_suppressed_cancel_is_not_counted() {
+        let gate = Arc::new(CancelGate::new());
+        let guard = gate.protect();
+        assert!(!gate.try_cancel());
+        drop(guard);
+        assert_eq!(gate.cancels(), 0);
     }
 
     #[tokio::test]

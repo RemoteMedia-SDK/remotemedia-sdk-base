@@ -2,8 +2,10 @@
 //! add-generator-cancellation).
 //!
 //! The filter task decides a cancel — its reason and the explicit choices of
-//! the canceller and the manifest — and records it here before waking the
-//! main task. The main task fires the in-flight call's token with it, after
+//! the canceller and the manifest — and records it here while waking the
+//! main task. A cancel belongs to the work the main task has taken up, from
+//! the moment the input leaves the queue ([`CallCancelSlot::take_up`]), not
+//! only once its call runs. The main task fires the in-flight call's token with it, after
 //! re-resolving it with the node's own default for this cancel, spawns the
 //! node's `on_cancel`, and only then drops the call's future. Token callbacks
 //! (a plugin's `cancel_call`, a worker's cancel frame) therefore always see
@@ -18,6 +20,7 @@ use remotemedia_traits::{
 };
 
 use crate::nodes::{CallCancel, StreamingNode};
+use crate::transport::CancelGate;
 
 /// What the router knows about a node's cancellation before any call.
 #[derive(Debug, Clone)]
@@ -92,11 +95,18 @@ impl CallCancelSlot {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A call starts: its context's cancellation. Clears a cancel recorded
-    /// while nothing was in flight.
+    /// The main task takes up the next input. A cancel let through from here
+    /// on is for this input; one recorded before was for earlier work and is
+    /// cleared. Returns the mark for [`CancelGate::cancelled_since`].
+    pub(crate) fn take_up(&self, gate: &CancelGate) -> u64 {
+        let mut pending = Self::lock(&self.pending);
+        *pending = None;
+        gate.cancels()
+    }
+
+    /// The call of the input taken up starts: its context's cancellation.
     pub(crate) fn begin(&self) -> CallCancel {
         let (source, cancel) = CallCancel::new();
-        *Self::lock(&self.pending) = None;
         *Self::lock(&self.current) = Some(InFlight {
             source,
             request: cancel.request.clone(),
@@ -110,14 +120,16 @@ impl CallCancelSlot {
         *Self::lock(&self.current) = None;
     }
 
-    /// The filter decided a cancel; the main task fires it.
-    pub(crate) fn record(&self, request: CancelRequest) {
-        *Self::lock(&self.pending) = Some(request);
-    }
-
-    /// The cancel was suppressed (`ProtectGuard`): forget it.
-    pub(crate) fn forget(&self) {
-        *Self::lock(&self.pending) = None;
+    /// The filter decided a cancel: let it through the gate and record it for
+    /// the main task to fire. One step against `take_up`, so the work it stops
+    /// is stopped for its reason. `false` when a `ProtectGuard` suppressed it.
+    pub(crate) fn cancel(&self, gate: &CancelGate, request: CancelRequest) -> bool {
+        let mut pending = Self::lock(&self.pending);
+        let delivered = gate.try_cancel();
+        if delivered {
+            *pending = Some(request);
+        }
+        delivered
     }
 
     /// Fire the in-flight call's token: with the recorded cancel, or with
