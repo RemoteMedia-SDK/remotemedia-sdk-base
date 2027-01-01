@@ -445,7 +445,12 @@ pub fn apply_hints(
     }
 
     // Ingress: nodes nothing feeds, minus sources.
-    let fed: HashSet<&str> = manifest.connections.iter().map(|c| c.to.as_str()).collect();
+    let fed: HashSet<&str> = manifest
+        .connections
+        .iter()
+        .filter(|c| !c.back)
+        .map(|c| c.to.as_str())
+        .collect();
     for node in &manifest.nodes {
         if fed.contains(node.id.as_str()) || !registry.has_node_type(&node.node_type) {
             continue;

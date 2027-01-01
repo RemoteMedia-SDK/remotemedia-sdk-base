@@ -12,6 +12,7 @@
 //! [`DataPacket`]: super::session_router::DataPacket
 
 use super::data::TransportData;
+use super::session_router::Trip;
 use crate::data::RuntimeData;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,16 +70,27 @@ impl Roster {
 pub struct Routed {
     pub data: RuntimeData,
     pub origin: Option<Arc<Origin>>,
+    /// In a session with back connections: the frame is under way.
+    pub(crate) trip: Option<Trip>,
 }
 
 impl Routed {
     pub fn new(data: RuntimeData, origin: Option<Arc<Origin>>) -> Self {
-        Self { data, origin }
+        Self {
+            data,
+            origin,
+            trip: None,
+        }
+    }
+
+    pub(crate) fn on(mut self, trip: Option<Trip>) -> Self {
+        self.trip = trip;
+        self
     }
 
     /// A payload with no participant identity.
     pub fn unattributed(data: RuntimeData) -> Self {
-        Self { data, origin: None }
+        Self::new(data, None)
     }
 
     /// The client-facing output: the payload's own `participant.*` fields win

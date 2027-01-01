@@ -50,7 +50,7 @@ use crate::{Error, Result};
 // use pyo3::prelude::*;
 // use pyo3::types::PyAny;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
@@ -81,10 +81,12 @@ pub struct GraphNode {
     /// Optional remote host
     pub host: Option<String>,
 
-    /// Input connections (node IDs that feed into this node)
+    /// Input connections (node IDs that feed into this node), without the
+    /// back connections
     pub inputs: Vec<String>,
 
-    /// Output connections (node IDs this node feeds into)
+    /// Output connections (node IDs this node feeds into), without the back
+    /// connections
     pub outputs: Vec<String>,
 }
 
@@ -97,10 +99,12 @@ pub struct PipelineGraph {
     /// Execution order (topologically sorted node IDs)
     pub execution_order: Vec<String>,
 
-    /// Source nodes (nodes with no inputs)
+    /// Source nodes (nodes with no inputs). A node that only back connections
+    /// feed is one: a circle has to begin somewhere.
     pub sources: Vec<String>,
 
-    /// Sink nodes (nodes with no outputs)
+    /// Sink nodes (nodes with no outputs). A node that hands its results back
+    /// is none: they are for the node it hands them to, not for the client.
     pub sinks: Vec<String>,
 }
 
@@ -125,10 +129,15 @@ impl PipelineGraph {
         }
 
         // Second pass: Build connections
+        let mut hands_back = HashSet::new();
         for connection in &manifest.connections {
             // Add output connection to source node
             if let Some(from_node) = nodes.get_mut(&connection.from) {
-                from_node.outputs.push(connection.to.clone());
+                if connection.back {
+                    hands_back.insert(connection.from.as_str());
+                } else {
+                    from_node.outputs.push(connection.to.clone());
+                }
             } else {
                 return Err(Error::Manifest(format!(
                     "Connection references unknown source node: {}",
@@ -138,7 +147,9 @@ impl PipelineGraph {
 
             // Add input connection to target node
             if let Some(to_node) = nodes.get_mut(&connection.to) {
-                to_node.inputs.push(connection.from.clone());
+                if !connection.back {
+                    to_node.inputs.push(connection.from.clone());
+                }
             } else {
                 return Err(Error::Manifest(format!(
                     "Connection references unknown target node: {}",
@@ -155,7 +166,7 @@ impl PipelineGraph {
             if node.inputs.is_empty() {
                 sources.push(id.clone());
             }
-            if node.outputs.is_empty() {
+            if node.outputs.is_empty() && !hands_back.contains(id.as_str()) {
                 sinks.push(id.clone());
             }
         }
@@ -169,6 +180,18 @@ impl PipelineGraph {
             sources,
             sinks,
         })
+    }
+
+    /// The graph for an executor that runs every node once, in order. A back
+    /// connection could not deliver anything there, so it is refused.
+    pub fn in_one_pass(manifest: &Manifest) -> Result<Self> {
+        if let Some(connection) = manifest.connections.iter().find(|c| c.back) {
+            return Err(Error::Manifest(format!(
+                "the back connection '{}' -> '{}' needs a streaming session; this executor runs every node once, in order",
+                connection.from, connection.to
+            )));
+        }
+        Self::from_manifest(manifest)
     }
 
     /// Perform topological sort using Kahn's algorithm
@@ -214,12 +237,34 @@ impl PipelineGraph {
 
         // Check for cycles
         if result.len() != nodes.len() {
-            return Err(Error::Manifest(
-                "Pipeline contains a cycle - cannot execute".to_string(),
-            ));
+            let sorted: HashSet<&str> = result.iter().map(String::as_str).collect();
+            return Err(Error::Manifest(format!(
+                "Pipeline contains a cycle - cannot execute: {}; {}",
+                Self::circle(nodes, &sorted).join(" -> "),
+                crate::manifest::BACK_HINT
+            )));
         }
 
         Ok(result)
+    }
+
+    /// A circle among the nodes that could not be sorted: each of them has an
+    /// input from another one, so walking the inputs comes round.
+    fn circle<'a>(nodes: &'a HashMap<String, GraphNode>, sorted: &HashSet<&str>) -> Vec<&'a str> {
+        let unsorted = |id: &&String| !sorted.contains(id.as_str());
+        let mut path: Vec<&str> = Vec::new();
+        let mut at = nodes.keys().filter(unsorted).min();
+        while let Some(id) = at {
+            if let Some(first) = path.iter().position(|seen| seen == id) {
+                path.drain(..first);
+                path.push(path[0]);
+                break;
+            }
+            path.push(id);
+            at = nodes[id].inputs.iter().filter(unsorted).min();
+        }
+        path.reverse();
+        path
     }
 
     /// Get a node by ID
@@ -471,7 +516,7 @@ impl Executor {
         tracing::info!("Executing pipeline: {}", manifest.metadata.name);
 
         // Step 1: Build pipeline graph
-        let graph = PipelineGraph::from_manifest(manifest)?;
+        let graph = PipelineGraph::in_one_pass(manifest)?;
         tracing::info!(
             "Built pipeline graph with {} nodes, execution order: {:?}",
             graph.node_count(),
@@ -622,7 +667,7 @@ impl Executor {
         );
 
         // Build graph
-        let graph = PipelineGraph::from_manifest(manifest)?;
+        let graph = PipelineGraph::in_one_pass(manifest)?;
         crate::manifest::validate(manifest)?;
 
         // Phase 1.11.1: Check if this is a simple linear pipeline or complex DAG
@@ -676,7 +721,7 @@ impl Executor {
         );
 
         // Build graph and validate
-        let graph = PipelineGraph::from_manifest(manifest)?;
+        let graph = PipelineGraph::in_one_pass(manifest)?;
         crate::manifest::validate(manifest)?;
 
         // Create streaming registry and nodes
@@ -875,7 +920,7 @@ impl Executor {
         );
 
         // Build graph and validate
-        let graph = PipelineGraph::from_manifest(manifest)?;
+        let graph = PipelineGraph::in_one_pass(manifest)?;
         crate::manifest::validate(manifest)?;
 
         // Create streaming registry and nodes
@@ -949,7 +994,7 @@ impl Executor {
         );
 
         // Build graph and validate
-        let graph = PipelineGraph::from_manifest(manifest)?;
+        let graph = PipelineGraph::in_one_pass(manifest)?;
         crate::manifest::validate(manifest)?;
 
         // Create fast audio nodes based on manifest

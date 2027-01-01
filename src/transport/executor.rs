@@ -1398,7 +1398,10 @@ impl PipelineExecutor {
         {
             let registry = self.registry.read().await;
             let takes_input = manifest.nodes.iter().any(|node| {
-                let is_source = !manifest.connections.iter().any(|c| c.to == node.id);
+                let is_source = !manifest
+                    .connections
+                    .iter()
+                    .any(|c| !c.back && c.to == node.id);
                 let self_driven = match node.session_input {
                     Some(takes) => !takes,
                     None => registry
@@ -1888,6 +1891,7 @@ mod tests {
     use super::*;
     use crate::manifest::{Connection, ManifestMetadata, NodeManifest};
 
+    mod back;
     mod body;
     mod emit;
     mod output_drain;

@@ -168,18 +168,20 @@ fn splice_inserted_nodes(manifest: &Manifest, inserted: &[InsertedNode]) -> Mani
                         from_port: prev_port,
                         to_port: None,
                         edge_transport: None,
+                        back: false,
                     });
                     prev = inserted_node.id.clone();
                     prev_port = None;
                 }
                 // The hop into the original target keeps how the original
-                // connection crosses processes.
+                // connection crosses processes, and whether it leads back.
                 new_connections.push(Connection {
                     from: prev,
                     to: conn.to.clone(),
                     from_port: prev_port,
                     to_port: conn.to_port.clone(),
                     edge_transport: conn.edge_transport.clone(),
+                    back: conn.back,
                 });
             }
         }
@@ -256,6 +258,7 @@ mod tests {
                 from_port: None,
                 to_port: None,
                 edge_transport: None,
+                back: false,
             }],
         );
 
@@ -292,6 +295,7 @@ mod tests {
                 from_port: Some("audio_out".into()),
                 to_port: Some("audio_in".into()),
                 edge_transport: None,
+                back: true,
             }],
             python_env: None,
             plugins: Vec::new(),
@@ -350,5 +354,9 @@ mod tests {
             rewritten.connections[2].to_port.as_deref(),
             Some("audio_in")
         );
+
+        // Only the last hop leads back: the converters run before it.
+        let back: Vec<bool> = rewritten.connections.iter().map(|c| c.back).collect();
+        assert_eq!(back, [false, false, true]);
     }
 }

@@ -79,6 +79,7 @@ fn manifest(nodes: &[&str], conns: &[(&str, &str)]) -> Manifest {
                 from_port: None,
                 to_port: None,
                 edge_transport: None,
+                back: false,
             })
             .collect(),
         ..Default::default()

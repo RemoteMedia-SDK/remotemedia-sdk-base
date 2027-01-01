@@ -205,8 +205,12 @@ impl GrpcPipelineClient {
     /// delivers each input to every source that takes it, as a session does
     /// for any other transport.
     fn input_node_id(manifest: &Manifest) -> Result<String> {
-        let targets: std::collections::HashSet<&str> =
-            manifest.connections.iter().map(|c| c.to.as_str()).collect();
+        let targets: std::collections::HashSet<&str> = manifest
+            .connections
+            .iter()
+            .filter(|c| !c.back)
+            .map(|c| c.to.as_str())
+            .collect();
         let candidates: Vec<&str> = manifest
             .nodes
             .iter()

@@ -623,10 +623,10 @@ impl<'a> CapabilityResolver<'a> {
 
         // Check for cycles
         if result.len() != nodes.len() {
-            return Err(Error::Execution(
-                "Cycle detected in pipeline graph - capability resolution requires a DAG"
-                    .to_string(),
-            ));
+            return Err(Error::Execution(format!(
+                "Cycle detected in pipeline graph - capability resolution requires a DAG; {}",
+                crate::manifest::BACK_HINT
+            )));
         }
 
         Ok(result)

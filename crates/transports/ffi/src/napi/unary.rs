@@ -145,7 +145,12 @@ pub(crate) async fn execute(
     let manifest: Manifest = serde_json::from_value(graph.clone())
         .map_err(|e| reason(format!("Failed to parse manifest: {e}")))?;
     let ids: HashSet<&str> = manifest.nodes.iter().map(|n| n.id.as_str()).collect();
-    let with_upstream: HashSet<&str> = manifest.connections.iter().map(|c| c.to.as_str()).collect();
+    let with_upstream: HashSet<&str> = manifest
+        .connections
+        .iter()
+        .filter(|c| !c.back)
+        .map(|c| c.to.as_str())
+        .collect();
     let with_downstream: HashSet<&str> = manifest
         .connections
         .iter()

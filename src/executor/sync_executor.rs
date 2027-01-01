@@ -234,7 +234,7 @@ impl SyncPipelineExecutor {
         manifest: &Manifest,
         registry: &SyncStreamingNodeRegistry,
     ) -> Result<Self> {
-        let graph = PipelineGraph::from_manifest(manifest)?;
+        let graph = PipelineGraph::in_one_pass(manifest)?;
         Self::from_graph(&graph, registry, None)
     }
 
@@ -244,7 +244,7 @@ impl SyncPipelineExecutor {
         registry: &SyncStreamingNodeRegistry,
         name: impl Into<String>,
     ) -> Result<Self> {
-        let graph = PipelineGraph::from_manifest(manifest)?;
+        let graph = PipelineGraph::in_one_pass(manifest)?;
         Self::from_graph(&graph, registry, Some(name.into()))
     }
 

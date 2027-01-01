@@ -223,6 +223,15 @@ impl SessionRouter {
                 );
                 Status::invalid_argument(format!("Invalid pipeline graph: {}", e))
             })?;
+            // Every packet goes through this router's one loop, which waits
+            // for a full node queue: a circle could stop it for good.
+            if let Some(c) = session_guard.manifest.connections.iter().find(|c| c.back) {
+                return Err(Status::invalid_argument(format!(
+                    "The back connection '{}' -> '{}' is not supported in a gRPC StreamPipeline \
+                     session; run the pipeline in a session of another transport",
+                    c.from, c.to
+                )));
+            }
             // This router has a single bounded input per node (no separate
             // filter / fan-out stages).
             let descriptor = SessionDescriptor::build(

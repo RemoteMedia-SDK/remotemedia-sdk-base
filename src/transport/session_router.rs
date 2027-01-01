@@ -42,6 +42,9 @@ mod tasks;
 use tasks::TaskGroup;
 mod children;
 use children::Children;
+mod back_links;
+use back_links::BackLinks;
+pub(crate) use back_links::{fed_back, Trip, Trips};
 mod call_cancel;
 mod input_queue;
 mod partition;
@@ -524,6 +527,15 @@ const NODE_INPUT_CAPACITY: usize = 16;
 /// normal TTS/VAD burst patterns while still bounding memory growth.
 const NODE_FANOUT_CAPACITY: usize = 1024;
 
+/// A back connection does not wait, so the queue it feeds takes a burst.
+fn input_capacity(fed_back: bool) -> usize {
+    if fed_back {
+        NODE_FANOUT_CAPACITY
+    } else {
+        NODE_INPUT_CAPACITY
+    }
+}
+
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
 
 /// Per-node task handles + input sender map, owned by the router for the
@@ -539,6 +551,8 @@ struct PipelineTasks {
     lifecycle: tokio::sync::broadcast::Sender<ParticipantEvent>,
     /// All spawned tasks (main + fan-out per node). Awaited on shutdown.
     tasks: TaskGroup,
+    /// Set for a pipeline with back connections.
+    back_links: Option<BackLinks>,
 }
 
 /// Whether the runtime drives a node with this nature from a clock.
@@ -1901,8 +1915,13 @@ impl SessionRouter {
         };
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let (lifecycle, _) = tokio::sync::broadcast::channel(64);
-        let (input_txs, mut input_rxs) =
-            input_queue::channels(self.cached_nodes.keys(), &self.bound_output_allocators);
+        let mut back_links = BackLinks::of(&self.manifest);
+        let (input_txs, mut input_rxs) = input_queue::channels(
+            self.cached_nodes.keys(),
+            &fed_back(&self.manifest),
+            back_links.as_ref().map(BackLinks::trips),
+            &self.bound_output_allocators,
+        );
 
         // Use the validated snapshot readers; other edges become stream channels.
         let mut stream_successors: HashMap<String, Vec<Successor>> = HashMap::new();
@@ -1932,7 +1951,10 @@ impl SessionRouter {
                     .entry(conn.from.clone())
                     .or_default()
                     .push(Successor {
-                        tx: tx.clone(),
+                        tx: match &mut back_links {
+                            Some(links) if conn.back => links.hold(tx),
+                            _ => tx.clone(),
+                        },
                         edge: (conn_idx < self.telemetry.edge_count()).then_some(conn_idx),
                         port,
                     });
@@ -2194,6 +2216,7 @@ impl SessionRouter {
             ingress_edges,
             lifecycle,
             tasks: TaskGroup::new(shutdown, handles),
+            back_links,
         })
     }
 
@@ -2255,6 +2278,9 @@ impl SessionRouter {
             roster,
             Some((nt.tel.clone(), nt.idx)),
         );
+        if let Some(trips) = successor_txs.iter().find_map(|succ| succ.tx.trips.clone()) {
+            emitter.track(trips);
+        }
         let emitter_closer = emitter.close_on_drop();
         if let Some(live) = live {
             live.track(emitter.clone());
@@ -2300,7 +2326,12 @@ impl SessionRouter {
                 // Dropped with this task: aborts reply forwarders, which
                 // cancels their in-flight endpoint calls.
                 let mut call_tasks = super::call_routing::CallTasks::default();
-                while let Some(Routed { data: out, origin }) = fan_rx.recv().await {
+                while let Some(Routed {
+                    data: out,
+                    origin,
+                    trip,
+                }) = fan_rx.recv().await
+                {
                     // `__call__` envelopes from opted-in nodes become endpoint
                     // calls and never reach taps, intercepts or successors.
                     if call_mode != super::call_routing::CallMode::Legacy {
@@ -2374,7 +2405,7 @@ impl SessionRouter {
                         let delivered = succ
                             .tx
                             .deliver(
-                                Routed::new(kept.clone(), origin.clone()),
+                                Routed::new(kept.clone(), origin.clone()).on(trip.clone()),
                                 &tel,
                                 succ.edge,
                                 fan_control.as_deref(),
@@ -2902,6 +2933,7 @@ impl SessionRouter {
                 let Routed {
                     data: input,
                     origin,
+                    trip,
                 } = input;
                 if node_trace_enabled() {
                     tracing::info!(
@@ -2989,7 +3021,11 @@ impl SessionRouter {
                         NodeState::Enabled => {}
                         NodeState::Bypass => {
                             cell.bypassed.fetch_add(1, RELAXED);
-                            if fan_tx.send(Routed::new(input, origin)).await.is_err() {
+                            if fan_tx
+                                .send(Routed::new(input, origin).on(trip))
+                                .await
+                                .is_err()
+                            {
                                 break false;
                             }
                             continue;
@@ -3034,6 +3070,7 @@ impl SessionRouter {
                 let cb_first_emit = first_emit_seen.clone();
                 let cb_output_count = output_count.clone();
                 let cb_origin = origin.clone();
+                let cb_trip = trip.clone();
                 let cb = Box::new(move |out: RuntimeData| {
                     // Latency from input arrival to this output.
                     let lat_us = dispatch_start_for_perf.elapsed().as_micros() as u64;
@@ -3064,7 +3101,7 @@ impl SessionRouter {
                     crate::transport::output_delivery::send_output(
                         &cb_fan_tx,
                         &cb_node_id,
-                        Routed::new(out, cb_origin.clone()),
+                        Routed::new(out, cb_origin.clone()).on(cb_trip.clone()),
                     )
                 });
 
@@ -3124,11 +3161,12 @@ impl SessionRouter {
                                         let fan_tx = fan_tx.clone();
                                         let id = main_node_id.clone();
                                         let origin = origin.clone();
+                                        let trip = trip.clone();
                                         Box::new(move |out| {
                                             // try_send with blocking_send
                                             // fallback — see the primary
                                             // cb above for rationale.
-                                            match fan_tx.try_send(Routed::new(out, origin.clone())) {
+                                            match fan_tx.try_send(Routed::new(out, origin.clone()).on(trip.clone())) {
                                                 Ok(()) => Ok(()),
                                                 Err(tokio::sync::mpsc::error::TrySendError::Full(out)) => {
                                                     tokio::task::block_in_place(|| {
@@ -3466,12 +3504,17 @@ impl SessionRouter {
             input_txs,
             ingress_edges: _,
             lifecycle: _,
-            tasks,
+            mut tasks,
+            back_links,
         } = pipeline;
         // Drop the router's copies of every node's input sender; each source
         // node sees `input_rx.recv()` return `None` and exits, cascading
         // through the graph.
         drop(input_txs);
+        // In a circle the queues would keep each other open.
+        if let Some(links) = back_links.filter(|_| !explicit_close) {
+            links.finish(&mut tasks).await;
+        }
         tasks.join(explicit_close).await
     }
 
@@ -3781,6 +3824,7 @@ mod tests {
                     ("cancelled".into(), cancelled),
                 ],
             ),
+            back_links: None,
         };
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
