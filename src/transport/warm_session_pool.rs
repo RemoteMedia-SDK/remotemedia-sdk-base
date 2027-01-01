@@ -70,7 +70,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hasher;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 
 /// Configuration knobs for [`WarmSessionPool`]. All fields have sensible
 /// defaults; tune only when you need different behaviour.
@@ -213,12 +213,10 @@ impl WarmSessionPool {
         self.ensure_watchdog();
 
         // If a refill is already in flight for this manifest, join it.
-        let join_notify = {
-            let state = self.state.lock().await;
-            state.refill_in_flight.get(&hash).cloned()
-        };
+        let state = self.state.lock().await;
+        let join_notify = state.refill_in_flight.get(&hash).cloned();
         if let Some(notify) = join_notify {
-            notify.notified().await;
+            ended(&notify, state).await;
             // Verify a session was actually parked before reporting Ok.
             // C2 fix: previously we returned Ok unconditionally, masking
             // refill chains that gave up.
@@ -242,6 +240,7 @@ impl WarmSessionPool {
             drop(state);
             return self.prewarm_fresh(manifest, hash, json).await;
         }
+        drop(state);
 
         self.prewarm_fresh(manifest, hash, json).await
     }
@@ -257,8 +256,7 @@ impl WarmSessionPool {
             // Race: another task may have inserted between our check
             // and now. If so, drop our notify and join theirs.
             if let Some(existing) = state.refill_in_flight.get(&hash).cloned() {
-                drop(state);
-                existing.notified().await;
+                ended(&existing, state).await;
                 // Re-check for a parked entry; if none, surface the
                 // failure rather than silently looping.
                 let state = self.state.lock().await;
@@ -334,7 +332,7 @@ impl WarmSessionPool {
             // lock) and pass it into `spawn_refill_task`. This closes the
             // window in which a concurrent `acquire` would observe no
             // marker and cold-build in parallel with the spawned task.
-            let (warm, await_refill, scheduled_refill) = {
+            let (warm, scheduled_refill) = {
                 let mut state = self.state.lock().await;
                 let target = state.targets.get(&hash).map(|(_, n)| *n).unwrap_or(0);
 
@@ -370,19 +368,25 @@ impl WarmSessionPool {
                     } else {
                         None
                     };
-                    (Some(handle), None, scheduled)
+                    (Some(handle), scheduled)
                 } else if hash_collision {
                     // Skip pool, no waiting — go straight to cold-build.
-                    (None, None, None)
+                    (None, None)
                 } else {
                     // Pool empty for this hash. If a refill is in flight
                     // and a target policy is set, wait for the refill;
                     // otherwise fall through to cold-build.
-                    let waiter = state.refill_in_flight.get(&hash).cloned();
-                    if waiter.is_some() && target > 0 {
-                        (None, waiter, None)
-                    } else {
-                        (None, None, None)
+                    match state.refill_in_flight.get(&hash).cloned() {
+                        Some(notify) if target > 0 => {
+                            ended(&notify, state).await;
+                            // Loop and retry the pool lookup. If the refill
+                            // succeeded, we'll find a warm entry. If it
+                            // failed, the marker is gone and target may have
+                            // been satisfied by some other path or we'll fall
+                            // through to cold-build below.
+                            continue;
+                        }
+                        _ => (None, None),
                     }
                 }
             };
@@ -400,16 +404,6 @@ impl WarmSessionPool {
                     }
                 }
                 return Ok(handle);
-            }
-
-            if let Some(notify) = await_refill {
-                notify.notified().await;
-                // Loop and retry the pool lookup. If the refill
-                // succeeded, we'll find a warm entry. If it failed,
-                // the marker is gone and target may have been satisfied
-                // by some other path or we'll fall through to
-                // cold-build below.
-                continue;
             }
 
             // Pool empty + no in-flight refill to wait on. Cold-build.
@@ -767,6 +761,16 @@ impl WarmSessionPool {
     }
 }
 
+/// Lets go of the pool and waits until the build behind `notify` has ended.
+/// `notify` comes from the pool's state as it is held here: it is taken from
+/// there before it is signalled, and the signal reaches only those who listen
+/// by then. So listening starts before the pool is let go.
+async fn ended(notify: &Notify, state: MutexGuard<'_, PoolState>) {
+    let signal = notify.notified();
+    drop(state);
+    signal.await;
+}
+
 /// Compute a stable 64-bit hash + canonical-JSON string for a manifest.
 /// The canonical form sorts object keys recursively so that two
 /// `serde_json::Value`s that are semantically equal hash identically
@@ -1044,36 +1048,65 @@ mod tests {
         wait_for_pool_size(&pool, &manifest, 1).await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn prewarm_joins_in_flight_refill() {
-        // Best-effort coalescing test — a tight race may complete the
-        // refill before the second `prewarm` registers — but the
-        // assertion still holds: pool_size should be 1 (not 2) after
-        // both calls return, because they coalesce on a single refill
-        // (D4 idempotency).
         let executor = Arc::new(PipelineExecutor::new().unwrap());
         let pool = WarmSessionPool::new(executor.clone());
         let manifest = test_manifest();
+        let (hash, manifest_json) = compute_manifest_hash(&manifest);
 
-        let p1 = {
-            let pool = pool.clone();
-            let m = manifest.clone();
-            tokio::spawn(async move { pool.prewarm(m).await })
+        // A build that the test ends itself. Two real ones may also run one
+        // after the other, and then rightly park a session each.
+        let notify = Arc::new(Notify::new());
+        let mut state = pool.state.lock().await;
+        state.refill_in_flight.insert(hash, notify.clone());
+        drop(state);
+        let joined = {
+            let (pool, manifest) = (pool.clone(), manifest.clone());
+            tokio::spawn(async move { pool.prewarm(manifest).await })
         };
-        let p2 = {
-            let pool = pool.clone();
-            let m = manifest.clone();
-            tokio::spawn(async move { pool.prewarm(m).await })
-        };
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!joined.is_finished(), "it waits for the build under way");
 
-        p1.await.unwrap().unwrap();
-        p2.await.unwrap().unwrap();
+        let handle = executor
+            .cold_build_parked_session(manifest.clone())
+            .await
+            .unwrap();
+        let mut state = pool.state.lock().await;
+        state.refill_in_flight.remove(&hash);
+        state.entries.entry(hash).or_default().push_back(WarmEntry {
+            handle,
+            manifest_json,
+            parked_at: Instant::now(),
+        });
+        drop(state);
+        notify.notify_waiters();
 
-        assert_eq!(
-            pool.pool_size(&manifest).await,
-            1,
-            "concurrent prewarm calls should coalesce on one refill"
-        );
+        joined.await.unwrap().unwrap();
+        assert_eq!(pool.pool_size(&manifest).await, 1, "no second build");
+    }
+
+    /// Who finds a build under way must hear of its end, also when it ends at
+    /// that very moment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nobody_waits_for_a_build_that_has_ended() {
+        let executor = Arc::new(PipelineExecutor::new().unwrap());
+        let manifest = test_manifest();
+        for round in 0..100 {
+            let pool = WarmSessionPool::new(executor.clone());
+            let all = (0..8).map(|_| {
+                let (pool, manifest) = (pool.clone(), manifest.clone());
+                tokio::spawn(async move { pool.prewarm(manifest).await })
+            });
+            for one in all.collect::<Vec<_>>() {
+                let done = tokio::time::timeout(std::time::Duration::from_secs(10), one).await;
+                done.unwrap_or_else(|_| panic!("round {round}: still waiting"))
+                    .unwrap()
+                    .unwrap();
+            }
+        }
     }
 
     // ---- Phase 5 tests --------------------------------------------------

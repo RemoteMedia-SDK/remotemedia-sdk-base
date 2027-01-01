@@ -15,12 +15,23 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// What the test can observe of the node's instances after the fact.
-#[derive(Default)]
 struct Probe {
     /// Emitters of every instance, in creation order.
     emitters: Mutex<Vec<Emitter>>,
     /// Set when a background task saw its emitter close.
     saw_close: AtomicBool,
+    /// Background tasks with `wait` emit once the test gives a permit.
+    go: tokio::sync::Semaphore,
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            emitters: Mutex::default(),
+            saw_close: AtomicBool::default(),
+            go: tokio::sync::Semaphore::new(0),
+        }
+    }
 }
 
 /// A node driven by text commands (see `process_streaming_async`).
@@ -30,6 +41,8 @@ struct EmitNode {
     ticks: usize,
     /// Pause before each of those frames.
     tick_ms: u64,
+    /// The first of those frames waits for `Probe::go`.
+    wait: bool,
     /// The background task closes the emitter after its last frame.
     finish: bool,
     /// What the node itself declares.
@@ -55,8 +68,11 @@ impl StreamingNode for EmitNode {
         *self.emitter.lock().unwrap() = Some(emitter.clone());
         if self.ticks > 0 {
             let (ticks, probe) = (self.ticks, self.probe.clone());
-            let (tick_ms, finish) = (self.tick_ms, self.finish);
+            let (tick_ms, wait, finish) = (self.tick_ms, self.wait, self.finish);
             tokio::spawn(async move {
+                if wait {
+                    probe.go.acquire().await.unwrap().forget();
+                }
                 for n in 0..ticks {
                     if tick_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(tick_ms)).await;
@@ -186,6 +202,10 @@ impl StreamingNodeFactory for EmitFactory {
             scope: self.scope,
             ticks: params.get("ticks").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
             tick_ms: params.get("tick_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+            wait: params
+                .get("wait")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             finish: params
                 .get("finish")
                 .and_then(|v| v.as_bool())
@@ -336,7 +356,11 @@ async fn a_task_started_in_initialize_emits_with_no_input() {
     let (executor, probe) = executor().await;
     let mut session = executor
         .create_session(manifest(
-            &[("node", "EmitNode", serde_json::json!({"ticks": 3}))],
+            &[(
+                "node",
+                "EmitNode",
+                serde_json::json!({"ticks": 3, "wait": true}),
+            )],
             &[],
         ))
         .await
@@ -348,6 +372,8 @@ async fn a_task_started_in_initialize_emits_with_no_input() {
     let mut tap = control
         .subscribe(&ControlAddress::node_out("node"))
         .unwrap();
+    // A tap has only what comes after it.
+    probe.go.add_permits(1);
 
     // Nothing was sent to the session. Frames arrive in the order emitted,
     // attributed to nobody.
