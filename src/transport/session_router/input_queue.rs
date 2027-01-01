@@ -139,14 +139,17 @@ impl InputQueue {
         let delivered = match self.send_observed(data, edge).await {
             Ok(delivered) => delivered,
             Err(error) => {
-                crate::telemetry::publisher::record_node_error(
+                let reported = crate::telemetry::publisher::record_node_error(
                     telemetry,
                     telemetry.node_index(&self.node_id),
                     control,
                     &self.node_id,
                     &error.to_string(),
                 );
-                tracing::error!(node_id = %self.node_id, %error, "input queue admission failed");
+                // A full queue can refuse thousands of frames a second.
+                if let Some(count) = reported {
+                    tracing::error!(node_id = %self.node_id, %error, count, "input queue admission failed");
+                }
                 false
             }
         };

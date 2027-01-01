@@ -283,19 +283,21 @@ fn probe(slot: &std::sync::OnceLock<Box<dyn super::QueueProbe>>) -> u32 {
 }
 
 /// Count a dispatch or admission error and publish a rate-limited node event.
+/// Returns how many errors that event stands for, or `None` if this one only
+/// counts towards a later event, so that a log can keep to the same rate.
 pub fn record_node_error(
     telemetry: &SessionTelemetry,
     index: Option<usize>,
     control: Option<&SessionControl>,
     node_id: &str,
     message: &str,
-) {
-    let Some(index) = index else { return };
-    if let Some(event) = telemetry.record_error(index, message) {
-        if let Some(control) = control {
-            publish_node_error(control, node_id, &event.message, event.count);
-        }
+) -> Option<u64> {
+    let Some(index) = index else { return Some(1) };
+    let event = telemetry.record_error(index, message)?;
+    if let Some(control) = control {
+        publish_node_error(control, node_id, &event.message, event.count);
     }
+    Some(event.count)
 }
 
 /// Publish a (non-retained) `node_error` event on `__system__`.
